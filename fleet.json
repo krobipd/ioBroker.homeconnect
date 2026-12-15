@@ -5,7 +5,6 @@
     "_note": "Names: the instance objects of the manifest. Descriptions: since v1.15.0 EVERY datapoint carries an understandable explanation.",
     "name": {
       "auth": "authChannel",
-      "auth.session": "session",
       "auth.verificationUrl": "verificationUrl",
       "auth.signedIn": "signedIn",
       "auth.lastError": "lastError",
@@ -16,7 +15,6 @@
       "info.devicesAllOnline": "devicesAllOnline"
     },
     "desc": {
-      "auth.session": "sessionDesc",
       "auth.signedIn": "signedInDesc",
       "auth.lastError": "lastErrorDesc",
       "auth.verificationUrl": "verificationUrlDesc",
@@ -26,7 +24,7 @@
       "info.devicesAllOnline": "devicesAllOnlineDesc"
     }
   },
-  "forumThread": null,
+  "forumThread": "https://forum.iobroker.net/topic/85641/test-adapter-homeconnect-2.0.0-alpha",
   "_deviceIds": "Device object ids follow the fleet scheme model + the last four characters of the unit id (decision 36), set once and never derived again; a taken id gets the whole unit id, then a counter.",
   "deviceIds": "unit",
   "serverTest": {

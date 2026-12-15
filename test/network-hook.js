@@ -22,6 +22,8 @@ const dgram = require("node:dgram");
 const path = require("node:path");
 const { AsyncLocalStorage } = require("node:async_hooks");
 const { EventEmitter } = require("node:events");
+// a node method this hook wraps and calls with the arguments it got — typed by node per overload, called here untyped
+/** @typedef {(this: unknown, ...args: any[]) => any} Native */
 
 const dir = process.env.RESOURCE_PROBE_DIR;
 if (!dir) {
@@ -37,7 +39,9 @@ try {
   const { objects, states } = JSON.parse(fs.readFileSync(config, "utf8"));
   keep = new Set([Number(objects.port), Number(states.port)]);
 } catch (err) {
-  throw new Error(`network hook: cannot read the database ports from ${config} (${err.message})`);
+  throw new Error(
+    `network hook: cannot read the database ports from ${config} (${/** @type {Error} */ (err).message})`,
+  );
 }
 if (![...keep].every(p => Number.isInteger(p) && p > 0)) {
   throw new Error(`network hook: ${config} names no database ports`);
@@ -77,7 +81,8 @@ const byHook = () => {
 const record = (entry, hook = byHook()) =>
   fs.appendFileSync(log, `${JSON.stringify(hook ? { ...entry, hook } : entry)}\n`);
 // 3. It counts every call to a counterpart with its time — each HTTP request, each fetch, each UDP datagram, each raw TCP
-//    connection — one JSON line per call in RESOURCE_PROBE_DIR/<pid>.calls, against the limits the adapter declares in
+//    connection and each write on it (a corked batch once, round 172) — one JSON line per call in
+//    RESOURCE_PROBE_DIR/<pid>.calls, against the limits the adapter declares in
 //    src/lib/api-limits.json (round 100, krobi 2026-10-07 10:14: API limits are defined in the adapter and checked).
 const calls = path.join(dir, `${process.pid}.calls`);
 // The process's pulse (round 124, red-proof run 2026-10-16): a process blocked on a call that never ends writes no
@@ -99,7 +104,8 @@ setInterval(pulse, 2000).unref();
 //    sockets created on the way — is counted with `cause`. A call from a loop that started before the command (a queue
 //    worker created at the start) carries no cause.
 const command = new AsyncLocalStorage();
-const emitEvent = EventEmitter.prototype.emit;
+const emitEvent = /** @type {Native} */ (EventEmitter.prototype.emit);
+/** @this {EventEmitter} */
 function causeEmit(event, ...args) {
   if (event === "stateChange" && typeof args[0] === "string" && args[1] && args[1].ack === false) {
     return command.run(args[0], () => emitEvent.call(this, event, ...args));
@@ -108,15 +114,127 @@ function causeEmit(event, ...args) {
 }
 EventEmitter.prototype.emit = causeEmit;
 let nested = 0;
-const count = (kind, host, port, hook = byHook()) => {
+// each counted call carries its number `n` in its process — section 9 pairs an answer with it
+let counted = 0;
+// Round 171: an HTTP call carries its method and its path without the query (`match.method`, `match.pathPattern` — an
+// upstream that limits one endpoint, Home Connect's 5 program starts a minute, is declared as its own counterpart).
+/**
+ * @param {string} kind
+ * @param {unknown} host
+ * @param {unknown} port
+ * @param {boolean} [hook] byHook()
+ * @param {{ method: string, path: string }} [request] requestOf()
+ */
+const count = (kind, host, port, hook = byHook(), request = undefined) => {
   if (nested > 0 || keep.has(Number(port)) || hook) {
-    return;
+    return undefined;
   }
   const cause = command.getStore();
-  fs.appendFileSync(
-    calls,
-    `${JSON.stringify(cause === undefined ? { t: Date.now(), kind, host, port } : { t: Date.now(), kind, host, port, cause })}\n`,
-  );
+  const n = ++counted;
+  const line = { t: Date.now(), kind, host, port, ...request, ...(cause === undefined ? {} : { cause }), n };
+  fs.appendFileSync(calls, `${JSON.stringify(line)}\n`);
+  return n;
+};
+const requestOf = (method, pathname) => ({
+  method: String(method ?? "GET").toUpperCase(),
+  path: String(pathname ?? "/").split("?")[0] || "/",
+});
+// 10. It notes the first 1024 characters of each HTTP call's body (`{ n, body }` in RESOURCE_PROBE_DIR/<pid>.bodies —
+//     `match.bodyPattern`, Govee names the device of a call in its body) and when each call ended (`{ t, n }` in
+//     <pid>.closed: the response read to its end, cancelled or failed — a limit on calls open at the same time, Home
+//     Connect's 10 event channels, counts from the send to that end; round 171).
+const bodies = path.join(dir, `${process.pid}.bodies`);
+const closedLog = path.join(dir, `${process.pid}.closed`);
+// the first 1024 characters of a body as a text, or undefined
+const bodyText = body => {
+  const text =
+    typeof body === "string"
+      ? body
+      : Buffer.isBuffer(body) || body instanceof Uint8Array
+        ? Buffer.from(body).toString("utf8")
+        : body instanceof URLSearchParams
+          ? body.toString()
+          : undefined;
+  return text === undefined || text === "" ? undefined : text.slice(0, 1024);
+};
+const noteBody = (n, body) => {
+  if (n === undefined || body === undefined || body === null) {
+    return;
+  }
+  const text = bodyText(body);
+  if (text !== undefined) {
+    fs.appendFileSync(bodies, `${JSON.stringify({ n, body: text })}\n`);
+  }
+};
+const ended = new Set();
+const closed = n => {
+  if (n !== undefined && !ended.has(n)) {
+    ended.add(n);
+    fs.appendFileSync(closedLog, `${JSON.stringify({ t: Date.now(), n })}\n`);
+  }
+};
+const READS = new Set(["text", "json", "arrayBuffer", "blob", "formData", "bytes"]);
+// a fetch response whose end is noted: read through one of its readers, or through its body stream to the end
+const closeTracked = (n, response) => {
+  if (n === undefined || !(response instanceof Response)) {
+    return response;
+  }
+  if (response.body === null) {
+    closed(n);
+    return response;
+  }
+  const body = response.body;
+  let stream;
+  return new Proxy(response, {
+    get(target, prop) {
+      if (typeof prop === "string" && READS.has(prop)) {
+        return (...args) => target[prop](...args).finally(() => closed(n));
+      }
+      if (prop === "body") {
+        if (stream === undefined) {
+          const pass = new TransformStream();
+          body.pipeTo(pass.writable).then(
+            () => closed(n),
+            () => closed(n),
+          );
+          stream = pass.readable;
+        }
+        return stream;
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+};
+// 9. It stamps when an HTTP answer reaches the adapter — `{ t, n }` in RESOURCE_PROBE_DIR/<pid>.answered, `n` the call's
+//    number in <pid>.calls (round 170, homeconnect 2026-11-05: a tester's 50th call of a minute drew a 429 at the window's
+//    edge — the server counts a call at the latest when it answers it, so a place in a window frees `seconds · 1000`
+//    after the answer, not after the send). In the installations the limit tests judge (INVENTORY_COUNTED=1) every
+//    answer reaches the adapter ANSWER_DELAY_MS late: a fixture answers within milliseconds, and a limiter that frees its
+//    place after the send would hold one call too many unseen. 20 ms lies above a timer's lateness (0–3 ms, 20 timers
+//    of 150 ms on the development Mac, 2026-11-05). Round 171: with the answer's status (`{ t, n, status }`) — an error
+//    window counts the calls answered with 400 and up (`errors: true`), a series window the unbroken series of them
+//    (`errors: "successive"`, round 172 — Home Connect: "10 successive requests … which result in an error").
+const answeredLog = path.join(dir, `${process.pid}.answered`);
+const ANSWER_DELAY_MS = process.env.INVENTORY_COUNTED === "1" ? 20 : 0;
+const answered = (n, status) => {
+  if (n !== undefined) {
+    fs.appendFileSync(
+      answeredLog,
+      `${JSON.stringify({ t: Date.now(), n, ...(typeof status === "number" ? { status } : {}) })}\n`,
+    );
+  }
+};
+// a fetch answer on its way to the adapter: stamped as it goes, late in the counted installations
+const handOver = (n, response) => {
+  if (ANSWER_DELAY_MS === 0) {
+    answered(n, response?.status);
+    return response;
+  }
+  return new Promise(resolve => setTimeout(resolve, ANSWER_DELAY_MS)).then(() => {
+    answered(n, response?.status);
+    return response;
+  });
 };
 // 6. It notes every answer a counterpart sends — data on a connection, a datagram, a fetch response — at most one line
 //    per counterpart and second in RESOURCE_PROBE_DIR/<pid>.answers (round 104, krobi 2026-10-03 12:01 for every
@@ -167,7 +285,7 @@ const hung = (host, port) => {
   const [wordHost, wordPort] = word.split(" ");
   return String(host) === wordHost && (wordPort === undefined || Number(port) === Number(wordPort));
 };
-const silent = () => hangWord() === "*";
+/** @type {string | false} */
 let hangNext = false;
 // A device that hangs takes the connection and never answers: the hung connection goes to this black hole, opened before
 // the listen record below is patched (no record), so the adapter's own timeouts — connect, TLS, request — run as with a
@@ -180,7 +298,7 @@ const hole = net.createServer(socket => {
   socket.resume();
 });
 hole.listen(0, "127.0.0.1", () => {
-  blackHole = hole.address().port;
+  blackHole = /** @type {import("node:net").AddressInfo} */ (hole.address()).port;
 });
 hole.unref();
 // Each hung attempt that ends writes `hang-end`; when the last open one of a host has ended, `hang-idle` follows — the
@@ -190,7 +308,11 @@ const hangOpen = new Map();
 const hangStart = (host, port) => {
   const key = `${host} ${port}`;
   hangOpen.set(key, (hangOpen.get(key) ?? 0) + 1);
-  fs.appendFileSync(calls, `${JSON.stringify({ t: Date.now(), kind: "hang-start", host, port })}\n`);
+  // round 157 (inventory-template audit V21): a hung attempt a command opened carries it — the command suite holds its
+  // window until the adapter gave each one up
+  const cause = command.getStore();
+  const rec = { t: Date.now(), kind: "hang-start", host, port };
+  fs.appendFileSync(calls, `${JSON.stringify(cause === undefined ? rec : { ...rec, cause })}\n`);
 };
 const hangEnd = (host, port) => {
   fs.appendFileSync(calls, `${JSON.stringify({ t: Date.now(), kind: "hang-end", host, port })}\n`);
@@ -220,9 +342,12 @@ const silenceIfHung = socket => {
 // 7. It plays a counterpart that answers wrong (round 124, plan P5 — D6: a 500 and an empty 200 delete nothing; D21: a
 //    series of 429 makes the adapter back off; C26b: drifted fields crash nothing): while the file `fault` in
 //    RESOURCE_PROBE_DIR holds `500`, `429`, `empty` or `drift`, HTTP answers the adapter gets (fetch and http/https) are
-//    replaced — that status with an empty body (429 with `retry-after: 60`), an empty 200, or the real answer with its
+//    replaced — that status with an empty body (429 with `retry-after: 97`), an empty 200, or the real answer with its
 //    JSON drifted: of every object's keys the first of each three is gone, the second null, the third of another type.
-//    A 429 and `500all` (round 125, D21: a series of errors) replace every answer. A 500, an empty 200 and drift replace the first answer to each request (method,
+//    A 429 and `500all` (round 125, D21: a series of errors) replace every answer. `500press` (round 172, R172-21: the
+//    error press) replaces the answer of every call that fits a `match` in RESOURCE_PROBE_DIR/press-errors — read with
+//    test/counterparts.js, the one reading of test/fleet-suites.js, body included, so an http call is judged at its
+//    answer — and lets every other call through (a login keeps its answer). A 500, an empty 200 and drift replace the first answer to each request (method,
 //    host, port, path) of a process under that fault and let the repeat through: a wrong answer to every call stops a login-first adapter
 //    at its login, and it never asks for data (homeconnect retried its token for a minute, red-proof run 2026-10-16).
 //    Every request of the adapter is noted in RESOURCE_PROBE_DIR/<pid>.requests with the fault it met; the call itself
@@ -235,7 +360,17 @@ const faultWord = () => {
     return "";
   }
 };
-const FAULTS = new Set(["500", "429", "empty", "drift", "500all"]);
+const FAULTS = new Set(["500", "429", "empty", "drift", "500all", "500press"]);
+// R172-21: the counterparts an error press presses — their `match`, written by test/fleet-suites.js
+const pressErrors = path.join(dir, "press-errors");
+const pressedCall = call => {
+  try {
+    const { fits } = require(path.join(__dirname, "counterparts.js"));
+    return JSON.parse(fs.readFileSync(pressErrors, "utf8")).some(match => fits(call, match));
+  } catch {
+    return false; // no list or no reading: no 500 — the press verdict names the window that never filled
+  }
+};
 const requests = path.join(dir, `${process.pid}.requests`);
 const answeredWrong = new Set();
 // a long number in a path is a time or a counter, not another request
@@ -244,12 +379,16 @@ const requestKey = (method, host, port, pathname) =>
     /\d{6,}/g,
     "#",
   );
-// the fault this request meets ("" for none), noted with the request
-const faultFor = key => {
+// the fault this request meets ("" for none), noted with the request; `call` (host, port, method, path, body) for
+// `500press`
+/** @type {(key: string, call?: { host?: string, port?: unknown, method?: string, path?: string, body?: string }) => string} */
+const faultFor = (key, call = undefined) => {
   const mode = faultWord();
   let met = "";
   if (mode === "429" || mode === "500all") {
     met = mode;
+  } else if (mode === "500press") {
+    met = call !== undefined && pressedCall(call) ? mode : "";
   } else if (FAULTS.has(mode) && !answeredWrong.has(`${mode} ${key}`)) {
     answeredWrong.add(`${mode} ${key}`);
     met = mode;
@@ -291,8 +430,10 @@ const driftText = text => {
     return text; // not JSON — it goes on as it came
   }
 };
-const faultStatus = mode => (mode === "500" || mode === "500all" ? 500 : mode === "429" ? 429 : 200);
-const faultHeaders = mode => (mode === "429" ? { "retry-after": "60" } : {});
+const faultStatus = mode => (["500", "500all", "500press"].includes(mode) ? 500 : mode === "429" ? 429 : 200);
+/** @type {(mode: string) => Record<string, string>} */
+// round 171 (limits audit #26): 97 s — a fixed one-minute fallback after any 429 waits too short and shows it
+const faultHeaders = mode => (mode === "429" ? { "retry-after": "97" } : {});
 const refused = () => Object.assign(new Error("connect ECONNREFUSED (outage switch)"), { code: "ECONNREFUSED" });
 const reset = () => Object.assign(new Error("read ECONNRESET (outage switch)"), { code: "ECONNRESET" });
 const optionsOf = args => {
@@ -311,11 +452,12 @@ const track = (socket, opts) => {
   targets.set(socket, { host: opts.host ?? "localhost", port: Number(opts.port) });
   socket.once("close", () => open.delete(socket));
 };
-const connect = net.Socket.prototype.connect;
+const connect = /** @type {Native} */ (net.Socket.prototype.connect);
 // Round 104: an outgoing raw connection — not one an http client or fetch (undici) opened, whose requests are counted
 // where they begin, and not one a server of the adapter accepted (its writes are answers, not calls)
 const rawOut = new WeakSet();
 const byClient = () => /node:_http_(client|agent)|node:https|node:internal\/deps\/undici/.test(new Error().stack || "");
+/** @this {net.Socket} */
 function cutConnect(...args) {
   // Round 107: the host and port a TLS connection was asked for, before a fixture hook below rerouted it (tls.connect)
   const asked = tlsAsked;
@@ -332,8 +474,9 @@ function cutConnect(...args) {
   ) {
     const host = hangNext || opts.host;
     hangNext = false;
-    // an HTTP request to a hung host was counted where it began; a raw connection is counted here
-    if (!/node:_http_(client|agent)|node:https/.test(new Error().stack || "")) {
+    // an HTTP request, a fetch or node's WebSocket to a hung host was counted where it began; a raw connection is
+    // counted here
+    if (!byClient()) {
       count("tcp", opts.host ?? "localhost", Number(opts.port));
     }
     const name = typeof host === "string" ? host : opts.host;
@@ -350,7 +493,9 @@ function cutConnect(...args) {
   // Round 100: an http agent hands `path: null` on — the record missed every HTTP and TLS connection until then, so
   // "chosen network address" never saw one (krobi 2026-10-03 11:38: the chosen address holds for the cloud too)
   if (typeof opts.path !== "string") {
-    if (!/node:_http_(client|agent)|node:https/.test(new Error().stack || "")) {
+    // round 171: undici's socket too — counted beside the fetch that opened it, a counterpart declared by its host alone
+    // held every fetch twice
+    if (!byClient()) {
       count("tcp", opts.host ?? "localhost", Number(opts.port));
     }
     record({
@@ -368,12 +513,20 @@ function cutConnect(...args) {
 }
 net.Socket.prototype.connect = cutConnect;
 // Round 101: while everything hangs, nothing the counterparts send reaches the adapter on a connection opened before.
-const socketEmit = net.Socket.prototype.emit;
+const socketEmit = /** @type {Native} */ (net.Socket.prototype.emit);
+/** @this {net.Socket} */
 function cutSocketEmit(event, ...args) {
+  // Round 157 (fleet-suite audit): the switch holds at once, also on a connection opened before — the interval below drops
+  // it within 100 ms, and an answer in that gap reached the adapter while every counterpart was cut
+  if (event === "data" && open.has(this) && down()) {
+    this.destroy(reset());
+    return false;
+  }
   if (event === "data" && open.has(this)) {
     silenceIfHung(this);
   }
-  if (event === "data" && open.has(this) && (silent() || (silenced.has(this) && hangWord() !== ""))) {
+  // `*` needs no branch of its own: hung() reads it, so silenceIfHung above already silenced the connection
+  if (event === "data" && open.has(this) && silenced.has(this) && hangWord() !== "") {
     return false;
   }
   if (event === "data" && open.has(this)) {
@@ -385,28 +538,52 @@ function cutSocketEmit(event, ...args) {
   return socketEmit.call(this, event, ...args);
 }
 net.Socket.prototype.emit = cutSocketEmit;
-const socketWrite = net.Socket.prototype.write;
+const socketWrite = /** @type {Native} */ (net.Socket.prototype.write);
 // Round 104 (krobi 2026-10-07 10:14: API limits are defined in the adapter and checked): every
 // write on such a connection is a call of kind `tcp-write` — a device protocol on one socket (YNCA, NUT, MQTT) sends its
 // commands there, and until now only the connections were counted, so no command limit was ever judged.
+// Round 172 (govee 2026-11-08): a corked batch — the writes between cork() and the uncork() that empties it — leaves as
+// one write and counts once; mqtt-packet 9 writes one CONNECT in 13 pieces under cork (a SUBSCRIBE in 6, a PUBLISH in 5),
+// and counting each piece put one connection at 21 calls, a number a library update could change without one more
+// message on the wire.
+const batched = new WeakSet();
+/** @this {net.Socket} */
 function causeWrite(...args) {
+  if (open.has(this) && down()) {
+    this.destroy(reset());
+    return false;
+  }
   silenceIfHung(this);
   const target = targets.get(this);
-  if (target !== undefined && open.has(this) && rawOut.has(this)) {
+  if (target !== undefined && open.has(this) && rawOut.has(this) && !batched.has(this)) {
     count("tcp-write", target.host, target.port);
+    if (this.writableCorked > 0) {
+      batched.add(this);
+    }
   }
   return socketWrite.apply(this, args);
 }
 net.Socket.prototype.write = causeWrite;
+const socketUncork = /** @type {Native} */ (net.Socket.prototype.uncork);
+/** @this {net.Socket} */
+function endBatch(...args) {
+  const out = socketUncork.apply(this, args);
+  if (this.writableCorked === 0) {
+    batched.delete(this);
+  }
+  return out;
+}
+net.Socket.prototype.uncork = endBatch;
 // Round 107: TLS started on a connection that is already open (STARTTLS, `tls.connect({ socket })`) — the TLS socket
 // writes and reads through the native handle of the one below, so it takes over that one's record: its writes are
 // calls, its data is an answer, and it is cut, silenced and hung like it.
 // Round 107 (K18): a TLS connection TLS opens itself is recorded with the host the adapter asked for — a fixture hook
 // below that reroutes `tls.connect` to a local server would otherwise leave only its own address in the record, and a
 // declared counterpart (a broker whose host differs per account) could never be told from any other.
-const tlsConnect = tls.connect;
+const tlsConnect = /** @type {Native} */ (tls.connect);
 let tlsAsked = null;
 let tlsDepth = 0;
+/** @this {unknown} */
 function trackTls(...args) {
   const opts = args.find(a => a !== null && typeof a === "object" && !(a instanceof net.Socket)) ?? {};
   if (tlsDepth === 0 && !(opts.socket instanceof net.Socket)) {
@@ -464,9 +641,10 @@ for (const mod of [require("node:http"), require("node:https")]) {
         pathname = first.path ?? first.pathname;
         method = first.method;
       }
-      if (host !== undefined) {
-        count("http", String(host).replace(/:\d+$/, ""), port);
-      }
+      const n =
+        host === undefined
+          ? undefined
+          : count("http", String(host).replace(/:\d+$/, ""), port, undefined, requestOf(method, pathname));
       // a fixture hook below that calls http.request again is the same call, not a second one
       const outermost = nested === 0;
       nested++;
@@ -482,16 +660,79 @@ for (const mod of [require("node:http"), require("node:https")]) {
       }
       try {
         const req = original.apply(this, args);
-        const mode =
-          outermost && host !== undefined && !keep.has(Number(port)) && !byHook()
-            ? faultFor(requestKey(method, String(host).replace(/:\d+$/, ""), port, pathname))
-            : "";
-        if (mode) {
+        // R172-21: the body the error press judges a call by
+        let sent;
+        if (n !== undefined) {
+          // section 10: the body as the adapter writes it, and the end of the call
+          const write = req.write;
+          const end = req.end;
+          let noted = false;
+          const note = chunk => {
+            if (!noted && chunk !== undefined && typeof chunk !== "function") {
+              noted = true;
+              sent = bodyText(chunk);
+              noteBody(n, chunk);
+            }
+          };
+          req.write = function bodyWrite(chunk, ...rest) {
+            note(chunk);
+            return write.call(this, chunk, ...rest);
+          };
+          req.end = function bodyEnd(chunk, ...rest) {
+            note(chunk);
+            return end.call(this, chunk, ...rest);
+          };
+          req.once("close", () => closed(n));
+        }
+        const faulty = outermost && host !== undefined && !keep.has(Number(port)) && !byHook();
+        const key = faulty ? requestKey(method, String(host).replace(/:\d+$/, ""), port, pathname) : "";
+        // R172-21: the error press judges a call by its counterpart, its body included — so at its answer
+        const late = faulty && faultWord() === "500press";
+        const mode = faulty && !late ? faultFor(key) : "";
+        if (mode || late) {
           const emit = req.emit;
           req.emit = function faultEmit(event, ...rest) {
-            return event === "response"
-              ? emit.call(this, event, faultResponse(mode, rest[0]))
-              : emit.call(this, event, ...rest);
+            if (event !== "response") {
+              return emit.call(this, event, ...rest);
+            }
+            const met = late
+              ? faultFor(key, {
+                  host: String(host).replace(/:\d+$/, ""),
+                  port,
+                  ...requestOf(method, pathname),
+                  body: sent,
+                })
+              : mode;
+            return emit.call(this, event, met ? faultResponse(met, rest[0]) : rest[0]);
+          };
+        }
+        if (n !== undefined) {
+          // section 9: the response, stamped as it goes to the adapter — late in the counted installations
+          const deliver = req.emit;
+          req.emit = function answeredEmit(event, ...rest) {
+            // round 171 (limits audit #27): a WebSocket of the `ws` package upgrades an HTTP request — its socket was the
+            // http client's, so no frame on it counted; from the upgrade on every write is a call (`tcp-write`)
+            if (event === "upgrade") {
+              answered(n, rest[0]?.statusCode);
+              if (rest[1] instanceof net.Socket) {
+                rawOut.add(rest[1]);
+              }
+            }
+            if (event !== "response") {
+              return deliver.call(this, event, ...rest);
+            }
+            if (ANSWER_DELAY_MS === 0) {
+              answered(n, rest[0]?.statusCode);
+              return deliver.call(this, event, ...rest);
+            }
+            setTimeout(() => {
+              answered(n, rest[0]?.statusCode);
+              // nobody takes it: drained, as node does with a response no listener takes
+              if (!deliver.call(this, event, ...rest)) {
+                rest[0]?.resume?.();
+              }
+            }, ANSWER_DELAY_MS);
+            return true;
           };
         }
         return req;
@@ -536,13 +777,14 @@ function faultResponse(mode, real) {
 }
 
 // Listening TCP servers (http, fastify): the address the server really holds, once it listens.
-const listen = net.Server.prototype.listen;
+const listen = /** @type {Native} */ (net.Server.prototype.listen);
 // Round 104: the port the adapter ASKED for (0 or none: the system picks one) — a fixed port is a declared one
 const askedPort = args => {
   const first = args[0];
   const port = first && typeof first === "object" ? first.port : first;
   return Number(port) || 0;
 };
+/** @this {net.Server} */
 function recordListen(...args) {
   const hook = byHook();
   const asked = askedPort(args);
@@ -557,7 +799,8 @@ function recordListen(...args) {
 net.Server.prototype.listen = recordListen;
 
 // Incoming TCP: a counterpart that connects to a server of the adapter.
-const serverEmit = net.Server.prototype.emit;
+const serverEmit = /** @type {Native} */ (net.Server.prototype.emit);
+/** @this {net.Server} */
 function cutServerEmit(event, ...args) {
   // round 133: the black hole's own side of a hung call is no connection of the adapter — tracked, `*` silenced it as a
   // hang of the client's ephemeral port that never ended
@@ -580,11 +823,21 @@ function cutServerEmit(event, ...args) {
 net.Server.prototype.emit = cutServerEmit;
 
 // fetch: wrapped at the call, so a fixture hook that assigns globalThis.fetch is cut as well.
+/** @type {Native | undefined} */
 let current = globalThis.fetch;
 const cutFetch = (...args) => {
+  let n;
   try {
     const url = new URL(args[0] instanceof Request ? args[0].url : String(args[0]));
-    count("http", url.hostname, Number(url.port) || (url.protocol === "https:" ? 443 : 80));
+    const method = args[1]?.method ?? (args[0] instanceof Request ? args[0].method : "GET");
+    n = count(
+      "http",
+      url.hostname,
+      Number(url.port) || (url.protocol === "https:" ? 443 : 80),
+      undefined,
+      requestOf(method, url.pathname),
+    );
+    noteBody(n, args[1]?.body);
   } catch {
     // not a URL fetch would accept either — it rejects on its own
   }
@@ -602,57 +855,116 @@ const cutFetch = (...args) => {
   // Round 104 (krobi 2026-10-03 11:38 "everything, cloud too"): a fetch a fixture hook answers opens no socket, so its
   // address is never seen — the record says whether the call could be bound at all: a `dispatcher` of its own (a global
   // one cannot be told from node's default Agent, measured round 104).
-  if (target !== undefined && !keep.has(targetPort)) {
+  if (target !== undefined && !keep.has(/** @type {number} */ (targetPort))) {
     record({ kind: "fetch", host: target, port: targetPort, bound: args[1]?.dispatcher !== undefined });
   }
   if (target !== undefined && hung(target, targetPort)) {
     const signal = args[1]?.signal ?? (args[0] instanceof Request ? args[0].signal : undefined);
+    // Round 157 (fleet-suite audit): a real fetch with a signal already aborted rejects at once — `abort` never fires
+    // again, and the hung call stood as "never ended" in D21
+    if (signal?.aborted) {
+      closed(n);
+      return Promise.reject(signal.reason ?? new DOMException("aborted", "AbortError"));
+    }
     hangStart(target, targetPort);
     return new Promise((_resolve, reject) => {
       signal?.addEventListener("abort", () => {
         hangEnd(target, targetPort);
+        closed(n);
         reject(signal.reason ?? new DOMException("aborted", "AbortError"));
       });
     });
   }
   if (down()) {
+    closed(n);
     return Promise.reject(new TypeError("fetch failed", { cause: refused() }));
   }
+  const fetchMethod = args[1]?.method ?? (args[0] instanceof Request ? args[0].method : "GET");
   const mode =
-    target !== undefined && !keep.has(targetPort) && !byHook()
-      ? faultFor(
-          requestKey(
-            args[1]?.method ?? (args[0] instanceof Request ? args[0].method : "GET"),
-            target,
-            targetPort,
-            targetPath,
-          ),
-        )
+    target !== undefined && !keep.has(/** @type {number} */ (targetPort)) && !byHook()
+      ? faultFor(requestKey(fetchMethod, target, targetPort, targetPath), {
+          host: target,
+          port: targetPort,
+          ...requestOf(fetchMethod, targetPath),
+          body: bodyText(args[1]?.body),
+        })
       : "";
   if (mode) {
     if (mode !== "drift") {
       return Promise.resolve(
         new Response(mode === "empty" ? "" : null, { status: faultStatus(mode), headers: faultHeaders(mode) }),
+      ).then(response => handOver(n, closeTracked(n, response)));
+    }
+    return /** @type {Native} */ (current)(...args)
+      .then(async response => {
+        const headers = new Headers(response.headers);
+        headers.delete("content-length");
+        headers.delete("content-encoding");
+        return new Response(driftText(await response.text()), {
+          status: response.status,
+          statusText: response.statusText,
+          headers,
+        });
+      })
+      .then(
+        response => handOver(n, closeTracked(n, response)),
+        err => {
+          closed(n);
+          throw err;
+        },
       );
-    }
-    return current(...args).then(async response => {
-      const headers = new Headers(response.headers);
-      headers.delete("content-length");
-      headers.delete("content-encoding");
-      return new Response(driftText(await response.text()), {
-        status: response.status,
-        statusText: response.statusText,
-        headers,
-      });
-    });
   }
-  return current(...args).then(response => {
-    if (target !== undefined) {
-      answer("http", target, targetPort);
-    }
-    return response;
-  });
+  return /** @type {Native} */ (current)(...args).then(
+    response => {
+      if (target !== undefined) {
+        answer("http", target, targetPort);
+      }
+      return handOver(n, closeTracked(n, response));
+    },
+    err => {
+      closed(n);
+      throw err;
+    },
+  );
 };
+// Round 171 (limits audit #27): node's own WebSocket (undici) — every message it sends is a call (`tcp-write`) to the
+// host of its address, like a write on a raw connection
+const NativeWebSocket = globalThis.WebSocket;
+if (typeof NativeWebSocket === "function" && typeof NativeWebSocket.prototype.send === "function") {
+  const portOf = url => Number(url.port) || (url.protocol === "wss:" || url.protocol === "https:" ? 443 : 80);
+  const send = NativeWebSocket.prototype.send;
+  NativeWebSocket.prototype.send = function countedSend(...args) {
+    try {
+      const url = new URL(this.url);
+      count("tcp-write", url.hostname, portOf(url));
+    } catch {
+      // no address — send throws on its own
+    }
+    return Reflect.apply(send, this, args);
+  };
+  // its handshake is the HTTP request the `ws` package makes too, opened past the wrapped fetch: counted where it begins,
+  // answered with the upgrade, ended at the upgrade or when it fails
+  globalThis.WebSocket = class CountedWebSocket extends NativeWebSocket {
+    /** @param {ConstructorParameters<typeof NativeWebSocket>} args */
+    constructor(...args) {
+      let n;
+      try {
+        const url = new URL(String(args[0]));
+        n = count("http", url.hostname, portOf(url), undefined, requestOf("GET", url.pathname));
+      } catch {
+        // no address — the constructor throws on its own
+      }
+      super(...args);
+      if (n !== undefined) {
+        this.addEventListener("open", () => {
+          answered(n, 101);
+          closed(n);
+        });
+        this.addEventListener("close", () => closed(n));
+      }
+    }
+  };
+}
 function getFetch() {
   return current && cutFetch;
 }
@@ -666,7 +978,8 @@ Object.defineProperty(globalThis, "fetch", {
 });
 
 // UDP: where each socket binds, which groups it joins on which interface, where its multicast leaves, where it sends.
-const bind = dgram.Socket.prototype.bind;
+const bind = /** @type {Native} */ (dgram.Socket.prototype.bind);
+/** @this {dgram.Socket} */
 function recordBind(...args) {
   const hook = byHook();
   const asked = askedPort(args);
@@ -678,12 +991,14 @@ function recordBind(...args) {
 }
 dgram.Socket.prototype.bind = recordBind;
 const addMembership = dgram.Socket.prototype.addMembership;
+/** @this {dgram.Socket} */
 function recordJoin(group, iface) {
   record({ kind: "join", id: idOf(this), group, iface });
   return addMembership.call(this, group, iface);
 }
 dgram.Socket.prototype.addMembership = recordJoin;
 const setMulticastInterface = dgram.Socket.prototype.setMulticastInterface;
+/** @this {dgram.Socket} */
 function recordEgress(iface) {
   record({ kind: "egress", id: idOf(this), iface });
   return setMulticastInterface.call(this, iface);
@@ -692,8 +1007,8 @@ dgram.Socket.prototype.setMulticastInterface = recordEgress;
 // Section 8: the IPv4 literals of a payload that are an address of this machine, each recorded once per way.
 const ownAddresses = new Set(
   Object.values(require("node:os").networkInterfaces())
-    .flat()
-    .filter(i => i && (i.family === "IPv4" || i.family === 4))
+    .flatMap(list => list ?? [])
+    .filter(i => i.family === "IPv4")
     .map(i => i.address),
 );
 const advertised = new Set();
@@ -718,7 +1033,8 @@ const noteAdvert = (via, chunk) => {
 };
 const sentTo = new Set();
 const hookSockets = new WeakMap();
-const send = dgram.Socket.prototype.send;
+const send = /** @type {Native} */ (dgram.Socket.prototype.send);
+/** @this {dgram.Socket} */
 function cutSend(...args) {
   // send(msg, port, address) or send(msg, offset, length, port, address), as node:dgram reads it — round 101: the first
   // number was taken for the port, so the offset form (govee's LAN client) counted `localhost:0` and never hung
@@ -755,9 +1071,10 @@ function cutSend(...args) {
   }
 }
 dgram.Socket.prototype.send = cutSend;
-const emit = dgram.Socket.prototype.emit;
+const emit = /** @type {Native} */ (dgram.Socket.prototype.emit);
+/** @this {dgram.Socket} */
 function cutEmit(event, ...args) {
-  if (event === "message" && (down() || silent())) {
+  if (event === "message" && down()) {
     return false;
   }
   // Round 107: a counterpart that hangs sends nothing either — also one that began to hang while the adapter ran

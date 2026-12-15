@@ -189,10 +189,10 @@ const httpMock = vi.hoisted(() => ({
   postForm: vi.fn(),
 }));
 // The transport is faked; the wording of a 429 is the real one.
-vi.mock("./lib/http", async importOriginal => ({
-  ...httpMock,
-  rateLimitText: (await importOriginal<{ rateLimitText: typeof rateLimitText }>()).rateLimitText,
-}));
+vi.mock("./lib/http", async importOriginal => {
+  const actual = await importOriginal<{ rateLimitText: typeof rateLimitText; spokenDuration: typeof spokenDuration }>();
+  return { ...httpMock, rateLimitText: actual.rateLimitText, spokenDuration: actual.spokenDuration };
+});
 
 // The declared limits as the adapter loaded them; `widen` plays the inventory run's pacing hook, which multiplies every
 // `max` by 1000 while the adapter process loads src/lib/api-limits.json.
@@ -200,13 +200,18 @@ const limitsMock = vi.hoisted(() => ({ widen: 1 }));
 vi.mock("./lib/api-limits", async importOriginal => {
   const actual = await importOriginal<typeof ApiLimits>();
   return {
-    declaredLimit: (seconds: number): number => actual.declaredLimit(seconds) * limitsMock.widen,
-    minimumGapMs: (): number => Math.ceil(actual.minimumGapMs() / limitsMock.widen),
+    ...actual,
+    counterparts: (): ApiLimits.Counterpart[] =>
+      actual.counterparts().map(c => ({ ...c, limits: c.limits.map(l => ({ ...l, max: l.max * limitsMock.widen })) })),
+    limitFor: (call: ApiLimits.LimitedCall, seconds: number): number =>
+      actual.limitFor(call, seconds) * limitsMock.widen,
   };
 });
 
 import * as mainModule from "./main";
-import type { JsonResult, rateLimitText } from "./lib/http";
+import { APP_CLIENT_ID } from "./lib/app-client";
+import { AppSignInError } from "./lib/auth-controller";
+import type { JsonResult, rateLimitText, spokenDuration } from "./lib/http";
 import type { WriteRequest } from "./lib/command-dispatch";
 import type * as ApiLimits from "./lib/api-limits";
 
@@ -254,8 +259,15 @@ interface FakeAuthCtl {
   refreshNow: ReturnType<typeof vi.fn>;
   persistPendingToken: ReturnType<typeof vi.fn>;
   settle: ReturnType<typeof vi.fn>;
+  appSignInLink: ReturnType<typeof vi.fn>;
+  completeAppSignIn: ReturnType<typeof vi.fn>;
+  tokenInfo: ReturnType<typeof vi.fn>;
+  lastPastedForm: string | undefined;
   accessToken: string | undefined;
   port: Record<string, (...a: never[]) => unknown>;
+  /** The OAuth driver the adapter built, and the options it gave the controller. */
+  auth: { config: { clientId: string; flow?: string } };
+  options: { mode?: string; baseUrl?: string } | undefined;
 }
 interface FakeStream {
   start: ReturnType<typeof vi.fn>;
@@ -358,9 +370,15 @@ function setup(config: Record<string, unknown> = {}): Ctx {
     syncs.push(s);
     return s;
   };
-  i.makeAuthController = (_auth: unknown, port: Record<string, (...a: never[]) => unknown>) => {
+  i.makeAuthController = (
+    auth: FakeAuthCtl["auth"],
+    port: Record<string, (...a: never[]) => unknown>,
+    options?: FakeAuthCtl["options"],
+  ) => {
     const a: FakeAuthCtl = {
       port,
+      auth,
+      options,
       accessToken: "AT",
       start: vi.fn(() => Promise.resolve(undefined)),
       requestSignIn: vi.fn(() => Promise.resolve("A new sign-in link was requested.")),
@@ -369,6 +387,10 @@ function setup(config: Record<string, unknown> = {}): Ctx {
       refreshNow: vi.fn(() => Promise.resolve(false)),
       persistPendingToken: vi.fn(() => Promise.resolve(undefined)),
       settle: vi.fn(() => Promise.resolve(undefined)),
+      appSignInLink: vi.fn(() => Promise.resolve("https://api.home-connect.com/security/oauth/authorize?x=1")),
+      completeAppSignIn: vi.fn(() => Promise.resolve("Signed in to Home Connect.")),
+      tokenInfo: vi.fn(() => undefined),
+      lastPastedForm: undefined,
     };
     auths.push(a);
     return a;
@@ -521,14 +543,6 @@ describe("Homeconnect onReady", () => {
     });
   });
 
-  it("forgets the stored login when the controller asks", async () => {
-    const ctx = setup();
-    ctx.i.states.set("auth.session", { val: "enc:abc", ack: true });
-    await ctx.i.onReady();
-    await (ctx.auths[0].port.clearStoredLogin as () => Promise<void>)();
-    expect(ctx.i.states.get("auth.session")).toEqual({ val: "", ack: true });
-  });
-
   it("reports a failing start-up instead of dying on an unhandled rejection", async () => {
     const ctx = setup();
     (ctx.i as unknown as { setStateChangedAsync: ReturnType<typeof vi.fn> }).setStateChangedAsync.mockRejectedValueOnce(
@@ -539,91 +553,174 @@ describe("Homeconnect onReady", () => {
   });
 });
 
+// The login is a secret the adapter creates: a file in the instance's data folder, never a datapoint (fleet standard,
+// Werkbank round 173 R173-13). Up to 2.0.0-alpha it stood in auth.session — it moves once.
 describe("Homeconnect stored login", () => {
-  it("stores the token encrypted, never as readable JSON", async () => {
+  let loginFile = "";
+  beforeEach(async () => {
+    const { mkdtempSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    dataFolder.path = mkdtempSync(join(tmpdir(), "hc-main-login-"));
+    loginFile = join(dataFolder.path, "login.json");
+  });
+  afterEach(async () => {
+    const { rmSync } = await import("node:fs");
+    rmSync(dataFolder.path, { recursive: true, force: true });
+    dataFolder.path = "";
+  });
+  const stored = async (): Promise<unknown> => {
+    const { existsSync, readFileSync } = await import("node:fs");
+    return existsSync(loginFile)
+      ? (JSON.parse(readFileSync(loginFile, "utf8")) as { session: unknown }).session
+      : undefined;
+  };
+  const keep = async (session: string): Promise<void> => {
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(loginFile, JSON.stringify({ session }));
+  };
+  /**
+   * The manifest object of the datapoint that held the login up to 2.0.0-alpha.
+   *
+   * @param ctx the test context
+   * @param val the value it holds, if any
+   */
+  const sessionObject = (ctx: Ctx, val?: unknown): void => {
+    ctx.i.objects.set("auth.session", {
+      type: "state",
+      common: { type: "string", read: true, write: false },
+      native: {},
+    });
+    if (val !== undefined) {
+      ctx.i.states.set("auth.session", { val, ack: true });
+    }
+  };
+
+  it("stores the token encrypted in its data folder, never in a datapoint and never as readable JSON", async () => {
     const ctx = setup();
     await ctx.i.onReady();
     await ctx.auths[0].port.saveToken({ accessToken: "AT", refreshToken: "RT", accessExpires: 1, scope: "" } as never);
 
-    const stored = ctx.i.states.get("auth.session")?.val as string;
-    // The refresh token is a long-lived credential to the user's appliances. In
-    // cleartext it is readable by anything that can read the object DB.
-    expect(stored).not.toContain("RT");
-    expect(() => JSON.parse(stored)).toThrow();
-    expect(stored).toBe(ctx.i.encrypt('{"accessToken":"AT","refreshToken":"RT","accessExpires":1,"scope":""}'));
+    const session = (await stored()) as string;
+    // The refresh token is a long-lived credential to the user's appliances.
+    expect(session).not.toContain("RT");
+    expect(session).toBe(ctx.i.encrypt('{"accessToken":"AT","refreshToken":"RT","accessExpires":1,"scope":""}'));
+    expect(ctx.i.states.has("auth.session")).toBe(false);
   });
 
   it("reads back its own encrypted token", async () => {
     const ctx = setup();
+    await keep(ctx.i.encrypt(JSON.stringify({ accessToken: "AT", refreshToken: "SECRET" })));
     await ctx.i.onReady();
-    ctx.i.states.set("auth.session", {
-      val: ctx.i.encrypt(JSON.stringify({ accessToken: "AT", refreshToken: "SECRET" })),
-      ack: true,
-    });
     await expect(ctx.auths[0].port.loadRefreshToken()).resolves.toBe("SECRET");
   });
 
-  it("knows a session the start-up read did not find is absent, without asking the database", async () => {
+  it("forgets the stored login when the controller asks", async () => {
     const ctx = setup();
-    // A fresh installation: the read-only object exists, its state does not yet.
-    ctx.i.objects.set("auth.session", {
-      type: "state",
-      common: { type: "string", read: true, write: false },
-      native: {},
-    });
+    await keep("enc:abc");
     await ctx.i.onReady();
-    ctx.i.getStateAsync.mockClear();
+    await (ctx.auths[0].port.clearStoredLogin as () => Promise<void>)();
+    expect(await stored()).toBeUndefined();
     await expect(ctx.auths[0].port.loadRefreshToken()).resolves.toBeUndefined();
-    const reads = ctx.i.getStateAsync.mock.calls as unknown[][];
-    expect(reads.filter(([id]) => String(id).endsWith("auth.session"))).toEqual([]);
   });
 
-  it("reads its read-only session from the start-up read, never one by one from the database", async () => {
+  it("moves the login out of auth.session into its file once, and deletes the datapoint", async () => {
     const ctx = setup();
-    // The manifest's auth.session is read-only: the adapter is its only writer.
-    ctx.i.objects.set("auth.session", {
-      type: "state",
-      common: { type: "string", read: true, write: false },
-      native: {},
-    });
-    ctx.i.states.set("auth.session", {
-      val: ctx.i.encrypt(JSON.stringify({ accessToken: "AT", refreshToken: "HELD" })),
-      ack: true,
-    });
+    const session = ctx.i.encrypt(JSON.stringify({ accessToken: "AT", refreshToken: "HELD" }));
+    sessionObject(ctx, session);
     await ctx.i.onReady();
+    expect(await stored()).toBe(session);
+    expect(ctx.i.delObjectAsync).toHaveBeenCalledWith("auth.session");
+    expect(ctx.i.objects.has("auth.session")).toBe(false);
     ctx.i.getStateAsync.mockClear();
     await expect(ctx.auths[0].port.loadRefreshToken()).resolves.toBe("HELD");
+    // from the start-up read, never one by one from the database
     const reads = ctx.i.getStateAsync.mock.calls as unknown[][];
     expect(reads.filter(([id]) => String(id).endsWith("auth.session"))).toEqual([]);
   });
 
-  it("keeps the previous adapter's cleartext login across the update", async () => {
+  it("moves the previous adapter's cleartext login encrypted", async () => {
     const ctx = setup();
+    // The old generation stored plain JSON. Without this path every existing user has to sign in again after updating.
+    sessionObject(ctx, JSON.stringify({ refresh_token: "LEGACY" }));
     await ctx.i.onReady();
-    // The old generation stored plain JSON. Without this path every existing user
-    // has to run the device flow again after updating.
-    ctx.i.states.set("auth.session", { val: JSON.stringify({ refresh_token: "LEGACY" }), ack: true });
+    expect(await stored()).toBe(ctx.i.encrypt(JSON.stringify({ refresh_token: "LEGACY" })));
     await expect(ctx.auths[0].port.loadRefreshToken()).resolves.toBe("LEGACY");
   });
 
-  it("reports no login for an empty, missing or undecryptable session", async () => {
+  it("keeps a login file that is already there over the datapoint, and still deletes the datapoint", async () => {
+    const ctx = setup();
+    const newer = ctx.i.encrypt(JSON.stringify({ refreshToken: "NEWER" }));
+    await keep(newer);
+    sessionObject(ctx, ctx.i.encrypt(JSON.stringify({ refreshToken: "OLDER" })));
+    await ctx.i.onReady();
+    expect(await stored()).toBe(newer);
+    expect(ctx.i.objects.has("auth.session")).toBe(false);
+    await expect(ctx.auths[0].port.loadRefreshToken()).resolves.toBe("NEWER");
+  });
+
+  it("deletes an empty auth.session without writing a file", async () => {
+    const ctx = setup();
+    sessionObject(ctx);
+    await ctx.i.onReady();
+    expect(await stored()).toBeUndefined();
+    expect(ctx.i.objects.has("auth.session")).toBe(false);
+  });
+
+  it("keeps the datapoint and this run's login when the file cannot be written", async () => {
+    const ctx = setup();
+    const { rmSync } = await import("node:fs");
+    rmSync(dataFolder.path, { recursive: true, force: true });
+    dataFolder.path = "";
+    sessionObject(ctx, ctx.i.encrypt(JSON.stringify({ refreshToken: "KEPT" })));
+    await ctx.i.onReady();
+    expect(ctx.i.delObjectAsync).not.toHaveBeenCalledWith("auth.session");
+    expect(ctx.i.log.warn).toHaveBeenCalledWith(
+      expect.stringContaining("Could not move the stored Home Connect login into the instance's data folder"),
+    );
+    await expect(ctx.auths[0].port.loadRefreshToken()).resolves.toBe("KEPT");
+    // a token that cannot be stored is reported by the controller, never lost in silence
+    await expect(
+      ctx.auths[0].port.saveToken({ accessToken: "A", refreshToken: "R", accessExpires: 1, scope: "" } as never),
+    ).rejects.toThrow("data folder");
+    // a reset forgets the unmoved login too, so the next start does not move it back
+    await (ctx.auths[0].port.clearStoredLogin as () => Promise<void>)();
+    expect(ctx.i.states.get("auth.session")).toEqual({ val: "", ack: true });
+    await expect(ctx.auths[0].port.loadRefreshToken()).resolves.toBeUndefined();
+  });
+
+  it("reports no login for a missing, empty or undecryptable file", async () => {
     const ctx = setup();
     await ctx.i.onReady();
     const load = ctx.auths[0].port.loadRefreshToken as () => Promise<string | undefined>;
 
     await expect(load()).resolves.toBeUndefined();
-    ctx.i.states.set("auth.session", { val: "", ack: true });
+    await keep("");
     await expect(load()).resolves.toBeUndefined();
-    // A session written by a different instance secret: decrypt throws, and an
+    // A login written with a different instance secret: decrypt throws, and an
     // escaping throw here would abort onReady before the device flow could run.
-    ctx.i.states.set("auth.session", { val: "gAAAAA-not-ours", ack: true });
+    await keep("gAAAAA-not-ours");
     await expect(load()).resolves.toBeUndefined();
     // Unreadable is not absent: the user learns why a sign-in is asked for again.
     expect(ctx.i.log.warn).toHaveBeenCalledWith(
       "The stored Home Connect login cannot be read on this system (it was saved by another ioBroker installation) — a new sign-in is required.",
     );
-    ctx.i.states.set("auth.session", { val: 42, ack: true });
-    await expect(load()).resolves.toBeUndefined();
+  });
+
+  it("sets a login file that is no JSON aside — kept for a look, never overwritten by the next sign-in", async () => {
+    const { existsSync, readFileSync, writeFileSync } = await import("node:fs");
+    writeFileSync(loginFile, "{half a fil");
+    const ctx = setup();
+    await ctx.i.onReady();
+    await expect(ctx.auths[0].port.loadRefreshToken()).resolves.toBeUndefined();
+    expect(existsSync(loginFile)).toBe(false);
+    expect(readFileSync(join(dataFolder.path, "login.unreadable.json"), "utf8")).toBe("{half a fil");
+    expect(ctx.i.log.warn).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /^The stored Home Connect login could not be read \(no JSON: .+\) — the file was kept as login\.unreadable\.json; a new sign-in is required\.$/,
+      ),
+    );
+    await ctx.auths[0].port.saveToken({ accessToken: "A", refreshToken: "R", accessExpires: 1, scope: "" } as never);
+    expect(readFileSync(join(dataFolder.path, "login.unreadable.json"), "utf8")).toBe("{half a fil");
   });
 });
 
@@ -671,6 +768,23 @@ describe("Homeconnect sign-in wiring", () => {
     expect(sync.markAllUnreachable.mock.invocationCallOrder[0]).toBeLessThan(
       sync.syncAppliances.mock.invocationCallOrder[0],
     );
+  });
+
+  it("opens the event stream right after the appliance list, before the appliances are read", async () => {
+    const ctx = setup();
+    await ctx.i.onReady();
+    const openAtList: number[] = [];
+    ctx.syncs[0].syncAppliances.mockImplementation((onList?: () => void) => {
+      onList?.();
+      // The appliances are read after this point: the stream must already be on its way.
+      openAtList.push(ctx.streams[0]?.start.mock.calls.length ?? 0);
+      return Promise.resolve(true);
+    });
+    await ctx.auths[0].port.onSignedIn();
+    expect(openAtList).toEqual([1]);
+    expect(ctx.streams).toHaveLength(1);
+    expect(ctx.streams[0].start).toHaveBeenCalledTimes(1);
+    expect(ctx.i.subscribed).toEqual(["*"]);
   });
 
   it("opens exactly one event stream, however often the sign-in completes", async () => {
@@ -1099,18 +1213,19 @@ describe("Homeconnect rate limiting", () => {
     expect(order).toEqual(["GET /api/r1", "PUT /api/w", "GET /api/r2", "GET /api/r3"]);
   });
 
-  it("tells the sync the error budget is used up after eight failed answers in a row, and free after a success", async () => {
+  it("tells the sync the error budget is used up two short of the declared series of ten, and free after a success", async () => {
     const ctx = setup();
     await ctx.i.onReady();
     const left = ctx.syncs[0].port.errorBudgetLeft as () => boolean;
-    httpMock.getJson.mockResolvedValue(failResult(409, { error: "SDK.Error.Refused" }));
+    // answers as http.ts stamps them — a status without its answer stamp would be no answer at all
+    httpMock.getJson.mockResolvedValue(failResult(409, { error: "SDK.Error.Refused", answeredAt: Date.now() }));
     for (let n = 0; n < 7; n++) {
       await get(ctx, `/api/f${n}`);
     }
     expect(left()).toBe(true);
     await get(ctx, "/api/f7");
     expect(left()).toBe(false);
-    httpMock.getJson.mockResolvedValue(okResult());
+    httpMock.getJson.mockResolvedValue({ ...okResult(), answeredAt: Date.now() });
     await get(ctx, "/api/ok");
     expect(left()).toBe(true);
   });
@@ -1326,6 +1441,937 @@ describe("Homeconnect rate limiting", () => {
     httpMock.getJson.mockResolvedValue(okResult());
     await get(ctx, path);
     expect(ctx.i.log.info).toHaveBeenCalledWith(`GET ${path} succeeded.`);
+  });
+});
+
+describe("Homeconnect request budget counted to the answer (tooling round 170)", () => {
+  const NOW = 1_700_000_000_000;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+  });
+  afterEach(() => vi.useRealTimers());
+
+  /** One call as the network hook stamps it: when it went out, and when its answer reached the adapter. */
+  interface Call {
+    t: number;
+    answered?: number;
+  }
+
+  /**
+   * The judge of the fleet's limit suite (test/inventory.js, tooling round 170): a call holds its place in a window
+   * until `seconds · 1000` after its answer — a call without one from its send —, and each call finds the places of
+   * the calls before it that still hold.
+   *
+   * @param calls the calls in the order they went out
+   * @param seconds the window
+   * @returns the most places held at any call, the call's own included
+   */
+  const mostHeld = (calls: readonly Call[], seconds: number): number => {
+    let most = 0;
+    for (let j = 0; j < calls.length; j++) {
+      const held = 1 + calls.slice(0, j).filter(i => calls[j].t - (i.answered ?? i.t) < seconds * 1000).length;
+      most = Math.max(most, held);
+    }
+    return most;
+  };
+
+  /**
+   * The transport answers every read `ms` after it went out — the counted installations of the limit suite hand every
+   * answer over 20 ms late — and stamps the answer like http.ts does.
+   *
+   * @param ms from the send to the answer, per call (by its index)
+   * @returns the calls as they go out
+   */
+  const answerAfter = (ms: (n: number) => number): Call[] => {
+    const calls: Call[] = [];
+    httpMock.getJson.mockImplementation(() => {
+      const call: Call = { t: Date.now() };
+      const wait = ms(calls.length);
+      calls.push(call);
+      return new Promise<JsonResult>(resolve =>
+        globalThis.setTimeout(() => {
+          call.answered = Date.now();
+          resolve({ ...okResult(), answeredAt: call.answered });
+        }, wait),
+      );
+    });
+    return calls;
+  };
+
+  /**
+   * The transport holds every read until the test answers it.
+   *
+   * @returns the calls and their answers
+   */
+  const answerByHand = (): { calls: Call[]; answer: Array<(res: JsonResult) => void> } => {
+    const calls: Call[] = [];
+    const answer: Array<(res: JsonResult) => void> = [];
+    httpMock.getJson.mockImplementation(() => {
+      calls.push({ t: Date.now() });
+      return new Promise<JsonResult>(resolve => answer.push(resolve));
+    });
+    return { calls, answer };
+  };
+
+  it("holds the second to ten calls when every answer comes 20 ms after its send", async () => {
+    const ctx = setup();
+    await ctx.i.onReady();
+    const calls = answerAfter(() => 20);
+    const reads = Array.from({ length: 12 }, (_, n) => ctx.i.apiGet(`/api/s${n}`));
+    await vi.advanceTimersByTimeAsync(5_000);
+    await Promise.all(reads);
+    expect(calls).toHaveLength(12);
+    // A gap of 100 ms from each send held 11 places at the 11th call: the first answer came 20 ms after its send.
+    expect(mostHeld(calls, 1)).toBeLessThanOrEqual(10);
+  });
+
+  it("holds the second to ten calls when the answers take longer than the gap", async () => {
+    const ctx = setup();
+    await ctx.i.onReady();
+    const calls = answerAfter(() => 500);
+    const reads = Array.from({ length: 15 }, (_, n) => ctx.i.apiGet(`/api/l${n}`));
+    await vi.advanceTimersByTimeAsync(10_000);
+    await Promise.all(reads);
+    expect(calls).toHaveLength(15);
+    expect(mostHeld(calls, 1)).toBeLessThanOrEqual(10);
+    // the 11th waits for a second after the first answer
+    expect(calls[10].t - (calls[0].answered ?? 0)).toBeGreaterThanOrEqual(1_000);
+  });
+
+  it("counts the 51st call of a minute from the first call's answer, not from its send", async () => {
+    // The tester's report (2.0.0-alpha.0): the list call's answer came at most 68 ms after its send, the next call
+    // went out a minute after the send and drew 429 "50 calls in 1 minute".
+    const ctx = setup();
+    await ctx.i.onReady();
+    const calls = answerAfter(() => 68);
+    const reads = Array.from({ length: 51 }, (_, n) => ctx.i.apiGet(`/api/m${n}`));
+    await vi.advanceTimersByTimeAsync(70_000);
+    await Promise.all(reads);
+    expect(calls).toHaveLength(51);
+    expect(calls[50].t - (calls[0].answered ?? 0)).toBeGreaterThanOrEqual(60_000);
+    expect(mostHeld(calls, 60)).toBeLessThanOrEqual(50);
+  });
+
+  it("lets a call that is still on its way hold its place in the minute", async () => {
+    const ctx = setup();
+    await ctx.i.onReady();
+    // the first call hangs for 70 s, every other one is answered at once
+    const calls = answerAfter(n => (n === 0 ? 70_000 : 0));
+    const reads = Array.from({ length: 51 }, (_, n) => ctx.i.apiGet(`/api/o${n}`));
+    await vi.advanceTimersByTimeAsync(75_000);
+    await Promise.all(reads);
+    expect(calls).toHaveLength(51);
+    // a minute after the first call's send it was still open — its place was not free
+    expect(calls[50].t - calls[0].t).toBeGreaterThan(60_000);
+    expect(mostHeld(calls, 60)).toBeLessThanOrEqual(50);
+  });
+
+  it("wakes the queue when an answer comes and holds the next call a second after it", async () => {
+    const ctx = setup();
+    await ctx.i.onReady();
+    const { calls, answer } = answerByHand();
+    const reads = Array.from({ length: 11 }, (_, n) => ctx.i.apiGet(`/api/w${n}`));
+    await vi.advanceTimersByTimeAsync(5_000);
+    // ten calls on their way fill the second — nothing frees on its own
+    expect(calls).toHaveLength(10);
+    const answeredAt = Date.now();
+    answer[0]({ ...okResult(), answeredAt });
+    await vi.advanceTimersByTimeAsync(999);
+    expect(calls).toHaveLength(10);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toHaveLength(11);
+    expect(calls[10].t - answeredAt).toBe(1_000);
+    for (const give of answer) {
+      give(okResult());
+    }
+    await Promise.all(reads);
+  });
+
+  it("frees the place of a call without an answer a window after its send — at once when that is past", async () => {
+    const ctx = setup();
+    await ctx.i.onReady();
+    const { calls, answer } = answerByHand();
+    const reads = Array.from({ length: 11 }, (_, n) => ctx.i.apiGet(`/api/n${n}`));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(calls).toHaveLength(10);
+    // the first call ends without an answer (a timeout): it counts from its send, five seconds ago
+    answer[0](failResult(0));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toHaveLength(11);
+    expect(calls[10].t).toBe(NOW + 5_000);
+    for (const give of answer) {
+      give(okResult());
+    }
+    await Promise.all(reads);
+  });
+
+  it("answers a request waiting for its place at the stop, although the adapter's wait never ends then", async () => {
+    const ctx = setup();
+    await ctx.i.onReady();
+    answerAfter(() => 0);
+    const first = ctx.i.apiGet("/api/first");
+    await vi.advanceTimersByTimeAsync(0);
+    await first;
+    // js-controller resolves no `delay` once the stop began (adapter.ts, `_stopInProgress`)
+    const delay = (ctx.i as unknown as { delay: ReturnType<typeof vi.fn> }).delay;
+    delay.mockImplementation(() => new Promise<void>(() => {}));
+    let done = false;
+    const waiting = ctx.i.apiGet("/api/second").then(v => ((done = true), v));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(done).toBe(false);
+    await new Promise<void>(resolve => ctx.i.onUnload(resolve));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(done).toBe(true);
+    await expect(waiting).resolves.toBeUndefined();
+  });
+
+  describe("across a restart", () => {
+    beforeEach(async () => {
+      const { mkdtempSync } = await import("node:fs");
+      const { tmpdir } = await import("node:os");
+      dataFolder.path = mkdtempSync(join(tmpdir(), "hc-main-held-"));
+    });
+    afterEach(async () => {
+      const { rmSync } = await import("node:fs");
+      rmSync(dataFolder.path, { recursive: true, force: true });
+      dataFolder.path = "";
+    });
+
+    it("hands the next process the minute counted from the answers", async () => {
+      const first = setup();
+      await first.i.onReady();
+      const calls = answerAfter(n => (n < 50 ? 500 : 0));
+      const spent = Array.from({ length: 50 }, (_, n) => first.i.apiGet(`/api/a${n}`));
+      await vi.advanceTimersByTimeAsync(20_000);
+      await Promise.all(spent);
+      await new Promise<void>(resolve => first.i.onUnload(resolve));
+      await vi.advanceTimersByTimeAsync(3_000);
+      const second = setup();
+      await second.i.onReady();
+      const next = second.i.apiGet("/api/b");
+      await vi.advanceTimersByTimeAsync(45_000);
+      await next;
+      expect(calls).toHaveLength(51);
+      // Home Connect counted the old process's first call when it answered, 500 ms after its send.
+      expect(calls[50].t - (calls[0].answered ?? 0)).toBe(60_000);
+    });
+
+    it("counts a request still on its way at the stop from the stop", async () => {
+      const first = setup();
+      await first.i.onReady();
+      const { calls } = answerByHand();
+      // ten reads that are still on their way at the stop
+      for (let n = 0; n < 10; n++) {
+        void first.i.apiGet(`/api/h${n}`);
+      }
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(calls).toHaveLength(10);
+      const stop = Date.now();
+      await new Promise<void>(resolve => first.i.onUnload(resolve));
+      // the host starts the instance again at once
+      await vi.advanceTimersByTimeAsync(300);
+      const second = setup();
+      await second.i.onReady();
+      const sentAt: number[] = [];
+      httpMock.getJson.mockImplementation(() => {
+        sentAt.push(Date.now());
+        return Promise.resolve(okResult());
+      });
+      const next = second.i.apiGet("/api/after");
+      await vi.advanceTimersByTimeAsync(2_000);
+      await next;
+      // ten places that were on their way at the stop fill the second after it
+      expect(sentAt).toEqual([stop + 1_000]);
+    });
+
+    it("hands over a request answered after the stop from its answer, so the next minute stays within 50", async () => {
+      // The first call is still on its way at the stop and answered 440 ms after it — the old process still lives
+      // then (the token request onUnload waits for, the host's grace after the callback). Every other call is
+      // answered 20 ms after its send.
+      const calls = answerAfter(n => (n === 0 ? 6_300 : 20));
+      const first = setup();
+      await first.i.onReady();
+      const spent = Array.from({ length: 50 }, (_, n) => first.i.apiGet(`/api/a${n}`));
+      await vi.advanceTimersByTimeAsync(5_860);
+      expect(calls).toHaveLength(50);
+      const stop = Date.now();
+      await new Promise<void>(resolve => first.i.onUnload(resolve));
+      expect(calls[0].answered).toBeUndefined();
+      // the host starts the instance again two seconds later
+      await vi.advanceTimersByTimeAsync(2_000);
+      await Promise.all(spent);
+      expect(calls[0].answered).toBe(stop + 440);
+      const second = setup();
+      await second.i.onReady();
+      const next = Array.from({ length: 50 }, (_, n) => second.i.apiGet(`/api/b${n}`));
+      await vi.advanceTimersByTimeAsync(80_000);
+      await Promise.all(next);
+      expect(calls).toHaveLength(100);
+      // Home Connect counts the first call until a minute after its answer: the next process's 50th call waits for it
+      expect(mostHeld(calls, 60)).toBeLessThanOrEqual(50);
+      expect(calls[99].t - (calls[0].answered ?? 0)).toBe(60_000);
+    });
+
+    it("hands over a request still on its way when the stop reports done from that moment", async () => {
+      const first = setup();
+      await first.i.onReady();
+      const { calls } = answerByHand();
+      // ten reads that are still on their way when the stop reports done
+      for (let n = 0; n < 10; n++) {
+        void first.i.apiGet(`/api/d${n}`);
+      }
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(calls).toHaveLength(10);
+      const stop = Date.now();
+      // the stop waits a second for a token request before it reports done
+      first.auths[0].settle.mockImplementation(
+        () => new Promise<void>(resolve => globalThis.setTimeout(resolve, 1_000)),
+      );
+      let doneAt = 0;
+      const done = new Promise<void>(resolve =>
+        first.i.onUnload(() => {
+          doneAt = Date.now();
+          resolve();
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      await done;
+      expect(doneAt).toBe(stop + 1_000);
+      await vi.advanceTimersByTimeAsync(300);
+      const second = setup();
+      await second.i.onReady();
+      const sentAt: number[] = [];
+      httpMock.getJson.mockImplementation(() => {
+        sentAt.push(Date.now());
+        return Promise.resolve(okResult());
+      });
+      const next = second.i.apiGet("/api/after");
+      await vi.advanceTimersByTimeAsync(2_000);
+      await next;
+      // still on their way when the stop reported done, they fill the second after that moment
+      expect(sentAt).toEqual([doneAt + 1_000]);
+    });
+  });
+
+  describe("the day's 1000 (krobi 2026-10-07 10:14: the limits are defined in the adapter and kept)", () => {
+    const DAY = 86_400_000;
+    beforeEach(async () => {
+      const { mkdtempSync } = await import("node:fs");
+      const { tmpdir } = await import("node:os");
+      dataFolder.path = mkdtempSync(join(tmpdir(), "hc-main-day-"));
+    });
+    afterEach(async () => {
+      const { rmSync } = await import("node:fs");
+      rmSync(dataFolder.path, { recursive: true, force: true });
+      dataFolder.path = "";
+    });
+
+    /**
+     * Leave places of the last day in the data folder, as a previous process hands them over: the oldest is a day old
+     * `freesInMs` from now, the others spread up to an hour ago — none of them in the last minute.
+     *
+     * @param count the places
+     * @param freesInMs when the oldest place is a day old
+     */
+    const seedDay = async (count: number, freesInMs: number): Promise<void> => {
+      const { writeFileSync } = await import("node:fs");
+      const oldest = NOW - DAY + freesInMs;
+      const step = Math.floor((NOW - 3_600_000 - oldest) / (count - 1));
+      const heldFrom = Array.from({ length: count }, (_, k) => oldest + k * step);
+      writeFileSync(join(dataFolder.path, "request-times.json"), JSON.stringify({ heldFrom }));
+    };
+
+    /** The hold of a day whose oldest place frees in two minutes, as the log says it (decision H-14). */
+    const HOLD_2_MIN =
+      "The adapter holds its requests to Home Connect for 2 min (limit: 1000 calls in 1 day) — commands in that time are dropped, reads wait for their place.";
+
+    /**
+     * Every warn line of the adapter — not only the ones that name the day: a second line about the same hold is
+     * one too many (decision H-14).
+     *
+     * @param ctx the adapter under test
+     * @returns the warnings
+     */
+    const warnings = (ctx: Ctx): string[] => ctx.i.log.warn.mock.calls.map(([m]) => String(m));
+
+    /**
+     * The sign-in transport of the adapter (device code, token poll, refresh).
+     *
+     * @param ctx the adapter under test
+     * @returns a refresh request as the sign-in sends it
+     */
+    const refresh = (ctx: Ctx): Promise<{ status: number; body: unknown }> =>
+      (
+        ctx.i as unknown as {
+          sendForm(path: string, form: Record<string, string>): Promise<{ status: number; body: unknown }>;
+        }
+      ).sendForm("/security/oauth/token", { grant_type: "refresh_token" });
+
+    it("takes over the places of the last day at a restart: a read waits until the oldest is a day old, a command is dropped", async () => {
+      await seedDay(1000, 120_000);
+      const ctx = setup();
+      await ctx.i.onReady();
+      httpMock.getJson.mockClear();
+      const read = ctx.i.apiGet("/api/a");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(httpMock.getJson).not.toHaveBeenCalled();
+      // a user's command in the hold is dropped, never sent later
+      await expect(ctx.i.apiWrite({ method: "PUT", path: "/api/p", body: { key: "k" } })).resolves.toBeUndefined();
+      await vi.advanceTimersByTimeAsync(120_000 - 1);
+      expect(httpMock.getJson).not.toHaveBeenCalled();
+      // nothing reads again what a dropped read missed — the read goes out when its place frees
+      await vi.advanceTimersByTimeAsync(1);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(1);
+      await expect(read).resolves.toEqual({ fine: true });
+      expect(httpMock.putJson).not.toHaveBeenCalled();
+      // one line for the hold, none for the dropped command
+      expect(warnings(ctx)).toEqual([HOLD_2_MIN]);
+    });
+
+    it("says a spent day once — the hold after the first freed place goes to debug", async () => {
+      await seedDay(1000, 120_000);
+      const ctx = setup();
+      await ctx.i.onReady();
+      httpMock.getJson.mockClear();
+      const first = ctx.i.apiGet("/api/a");
+      await vi.advanceTimersByTimeAsync(120_000);
+      await first;
+      expect(httpMock.getJson).toHaveBeenCalledTimes(1);
+      // the freed place is taken, the day is full again: the next frees with the seed's second place, 82.762 s on
+      const second = ctx.i.apiGet("/api/b");
+      await vi.advanceTimersByTimeAsync(82_762 - 1);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(2);
+      await second;
+      expect(warnings(ctx)).toEqual([HOLD_2_MIN]);
+      expect(ctx.i.log.debug).toHaveBeenCalledWith(
+        "The adapter holds its requests to Home Connect for 83 s (limit: 1000 calls in 1 day) — commands in that time are dropped, reads wait for their place.",
+      );
+    });
+
+    it.each([
+      [60_000, 1],
+      [60_001, 0],
+    ])(
+      "waits for the day's next place only up to a minute — frees in %i ms, commands sent: %i",
+      async (freesIn, sent) => {
+        await seedDay(1000, freesIn);
+        const ctx = setup();
+        await ctx.i.onReady();
+        const write = ctx.i.apiWrite({ method: "PUT", path: "/api/p", body: { key: "k" } });
+        await vi.advanceTimersByTimeAsync(60_001);
+        await write;
+        expect(httpMock.putJson).toHaveBeenCalledTimes(sent);
+      },
+    );
+
+    it("sends the command that won the day's last place, although the read behind it starts the hold", async () => {
+      await seedDay(999, 120_000);
+      const ctx = setup();
+      await ctx.i.onReady();
+      httpMock.getJson.mockClear();
+      const write = ctx.i.apiWrite({ method: "PUT", path: "/api/p", body: { key: "k" } });
+      const read = ctx.i.apiGet("/api/a");
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(write).resolves.toMatchObject({ ok: true });
+      expect(httpMock.putJson).toHaveBeenCalledTimes(1);
+      expect(httpMock.getJson).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(1);
+      await read;
+      expect(warnings(ctx)).toEqual([HOLD_2_MIN]);
+    });
+
+    it("sends a sign-in request in a spent day at once — the REST API's day does not count it", async () => {
+      await seedDay(1000, 7_200_000);
+      const ctx = setup();
+      await ctx.i.onReady();
+      httpMock.postForm.mockClear();
+      const answer = refresh(ctx);
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(answer).resolves.toMatchObject({ status: 200 });
+      expect(httpMock.postForm).toHaveBeenCalledTimes(1);
+      expect(warnings(ctx)).toEqual([]);
+      const host = (ctx.i as unknown as { reportHost(): { adapterState(): Record<string, unknown> } }).reportHost();
+      // api-docs: "Every HTTPS request to the Home Connect REST API counts toward the daily limit" — the token endpoint
+      // has its own quota (src/lib/api-limits.json)
+      expect(host.adapterState()).toMatchObject({ requestsLastDay: 1000 });
+    });
+
+    it("ends a sign-in request's wait for a pause of Home Connect at the stop, and the stop reports done", async () => {
+      const ctx = setup();
+      await ctx.i.onReady();
+      httpMock.postForm.mockClear();
+      ctx.i.restBlockedUntil = Date.now() + 5 * 3_600_000;
+      let answer: unknown = "pending";
+      void refresh(ctx).then(res => (answer = res));
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(answer).toBe("pending");
+      let done = false;
+      ctx.i.onUnload(() => (done = true));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(answer).toMatchObject({ status: 0, body: { error_description: "the adapter is shutting down" } });
+      expect(httpMock.postForm).not.toHaveBeenCalled();
+      expect(done).toBe(true);
+    });
+
+    it("hands the day's places to the request file while it runs, so a kill or a crash keeps them", async () => {
+      const { existsSync, readFileSync } = await import("node:fs");
+      const ctx = setup();
+      await ctx.i.onReady();
+      const calls = answerAfter(() => 20);
+      const read = ctx.i.apiGet("/api/a");
+      await vi.advanceTimersByTimeAsync(100);
+      await read;
+      const file = join(dataFolder.path, "request-times.json");
+      expect(existsSync(file)).toBe(false);
+      await vi.advanceTimersByTimeAsync(60_000);
+      const kept = JSON.parse(readFileSync(file, "utf8")) as { windows: Record<string, Record<string, unknown>> };
+      expect(kept.windows["Home Connect REST API"]["86400"]).toEqual({ account: [calls[0].answered] });
+    });
+
+    it("starts with a full budget when the request file cannot be read, says so on debug and writes it anew", async () => {
+      const { readFileSync, writeFileSync } = await import("node:fs");
+      const file = join(dataFolder.path, "request-times.json");
+      writeFileSync(file, "{half a fil");
+      const ctx = setup();
+      await ctx.i.onReady();
+      expect(ctx.i.log.debug).toHaveBeenCalledWith(
+        expect.stringMatching(/^Could not read the request budget of the previous run: no JSON: /),
+      );
+      const calls = answerAfter(() => 20);
+      const read = ctx.i.apiGet("/api/a");
+      await vi.advanceTimersByTimeAsync(100);
+      await read;
+      await vi.advanceTimersByTimeAsync(60_000);
+      const kept = JSON.parse(readFileSync(file, "utf8")) as { windows: Record<string, Record<string, unknown>> };
+      expect(kept.windows["Home Connect REST API"]["86400"]).toEqual({ account: [calls[0].answered] });
+    });
+
+    it("gives the event stream's connect its place before the reads that wait", async () => {
+      const ctx = setup();
+      await ctx.i.onReady();
+      await ctx.auths[0].port.onSignedIn();
+      httpMock.getJson.mockClear();
+      const takeSlot = ctx.streams[0].deps.takeSlot as () => Promise<unknown>;
+      const first = ctx.i.apiGet("/api/a");
+      const second = ctx.i.apiGet("/api/b");
+      let got: unknown = "pending";
+      void takeSlot().then(place => (got = place));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(got).toMatchObject({ sent: expect.any(Function) });
+      expect(httpMock.getJson).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(2);
+      await Promise.all([first, second]);
+    });
+
+    it("drops a write that waits when the day fills, instead of sending it when a place frees later", async () => {
+      await seedDay(990, 120_000);
+      const ctx = setup();
+      await ctx.i.onReady();
+      const { calls, answer } = answerByHand();
+      const reads = Array.from({ length: 10 }, (_, n) => ctx.i.apiGet(`/api/r${n}`));
+      await vi.advanceTimersByTimeAsync(5_000);
+      // ten reads on their way fill the second and, with the 990 of the last day, the day
+      expect(calls).toHaveLength(10);
+      const write = ctx.i.apiWrite({ method: "PUT", path: "/api/p", body: { key: "k" } });
+      await vi.advanceTimersByTimeAsync(0);
+      answer[0]({ ...okResult(), answeredAt: Date.now() });
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(write).resolves.toBeUndefined();
+      // five seconds into the run, the oldest place frees in 115 s
+      expect(warnings(ctx)).toEqual([HOLD_2_MIN.replace("2 min", "115 s")]);
+      for (const give of answer) {
+        give(okResult());
+      }
+      await Promise.all(reads);
+      // the hold ends when the oldest place is a day old — the dropped write still never goes out
+      await vi.advanceTimersByTimeAsync(130_000);
+      expect(httpMock.putJson).not.toHaveBeenCalled();
+    });
+
+    it("hands the next process every place of the last day, not only the last minute's", async () => {
+      const { readFileSync } = await import("node:fs");
+      const ctx = setup();
+      await ctx.i.onReady();
+      const calls = answerAfter(() => 20);
+      const read = ctx.i.apiGet("/api/a");
+      await vi.advanceTimersByTimeAsync(100);
+      await read;
+      expect(calls).toHaveLength(1);
+      // the instance runs two more hours, then stops
+      vi.setSystemTime(Date.now() + 2 * 3_600_000);
+      await new Promise<void>(resolve => ctx.i.onUnload(resolve));
+      const kept = JSON.parse(readFileSync(join(dataFolder.path, "request-times.json"), "utf8")) as {
+        windows: Record<string, Record<string, Record<string, number[]>>>;
+      };
+      expect(kept.windows["Home Connect REST API"]["86400"].account).toContain(calls[0].answered);
+    });
+
+    it("waits for a place of the day that frees within the minute instead of dropping the write", async () => {
+      await seedDay(1000, 5_000);
+      const ctx = setup();
+      await ctx.i.onReady();
+      const write = ctx.i.apiWrite({ method: "PUT", path: "/api/p", body: { key: "k" } });
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(httpMock.putJson).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(httpMock.putJson).toHaveBeenCalledTimes(1);
+      await expect(write).resolves.toMatchObject({ ok: true });
+      expect(warnings(ctx)).toEqual([]);
+    });
+
+    it("lets the event stream's connect wait for the end of the hold instead of asking again every few seconds", async () => {
+      await seedDay(1000, 120_000);
+      const ctx = setup();
+      await ctx.i.onReady();
+      await ctx.auths[0].port.onSignedIn();
+      const takeSlot = ctx.streams[0].deps.takeSlot as () => Promise<unknown>;
+      let got: unknown = "pending";
+      void takeSlot().then(place => (got = place));
+      await vi.advanceTimersByTimeAsync(119_000);
+      expect(got).toBe("pending");
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(got).toMatchObject({ sent: expect.any(Function) });
+    });
+
+    it("tells the connection test that requests pause, not that the adapter shuts down, when the day holds them", async () => {
+      await seedDay(1000, 120_000);
+      const ctx = setup();
+      await ctx.i.onReady();
+      await (ctx.auths[0].port.setConnected as (c: boolean) => Promise<void>)(true);
+      await ctx.auths[0].port.onSignedIn();
+      httpMock.getJson.mockClear();
+      const answer = await ctx.i.checkConnection();
+      expect(httpMock.getJson).not.toHaveBeenCalled();
+      expect(answer).toEqual({
+        error: "Home Connect requests are paused after a rate limit for another 120 s — try again later.",
+      });
+    });
+
+    it("reports the requests of the last minute and of the last day apart, and a spent day apart from a 429 pause", async () => {
+      await seedDay(1000, 120_000);
+      const ctx = setup();
+      await ctx.i.onReady();
+      const host = (ctx.i as unknown as { reportHost(): { adapterState(): Record<string, unknown> } }).reportHost();
+      expect(host.adapterState()).toMatchObject({
+        requestsLastMinute: 0,
+        requestsLastDay: 1000,
+        limitSpent: false,
+        limitPlaceFreesInS: 0,
+      });
+      const read = ctx.i.apiGet("/api/a");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(host.adapterState()).toMatchObject({ restPausedForS: 0, limitSpent: true, limitPlaceFreesInS: 120 });
+      await vi.advanceTimersByTimeAsync(120_000);
+      await read;
+    });
+  });
+
+  describe("every counterpart of the declaration (tooling round 171: every limit of every kind)", () => {
+    beforeEach(async () => {
+      const { mkdtempSync } = await import("node:fs");
+      const { tmpdir } = await import("node:os");
+      dataFolder.path = mkdtempSync(join(tmpdir(), "hc-main-counterparts-"));
+    });
+    afterEach(async () => {
+      const { rmSync } = await import("node:fs");
+      rmSync(dataFolder.path, { recursive: true, force: true });
+      dataFolder.path = "";
+    });
+    /**
+     * Every write is taken at once, its answer stamped like http.ts does.
+     *
+     * @returns the answer stamps of the PUT requests, in their order
+     */
+    const takeWrites = (): number[] => {
+      const answered: number[] = [];
+      httpMock.putJson.mockImplementation(() => {
+        answered.push(Date.now());
+        return Promise.resolve({ ...okResult(), answeredAt: Date.now() });
+      });
+      httpMock.deleteJson.mockImplementation(() => Promise.resolve({ ...okResult(), answeredAt: Date.now() }));
+      return answered;
+    };
+    /**
+     * A sign-in request as the sign-in sends it.
+     *
+     * @param ctx the adapter under test
+     * @param grant the grant type of the form
+     * @returns its answer
+     */
+    const signIn = (ctx: Ctx, grant: string): Promise<{ status: number }> =>
+      (
+        ctx.i as unknown as {
+          sendForm(path: string, form: Record<string, string>): Promise<{ status: number }>;
+        }
+      ).sendForm("/security/oauth/token", { grant_type: grant });
+    const start = (ctx: Ctx, n: number): Promise<unknown> =>
+      ctx.i.apiWrite({ method: "PUT", path: `/api/homeappliances/ha${n}/programs/active`, body: { key: "P" } });
+
+    it("keeps 50 reads a minute although program starts and token refreshes allow fewer — each counts its own", async () => {
+      const ctx = setup();
+      await ctx.i.onReady();
+      answerAfter(() => 20);
+      const reads = Array.from({ length: 50 }, (_, n) => ctx.i.apiGet(`/api/r${n}`));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(50);
+      await Promise.all(reads);
+    });
+
+    it("holds a sixth program start within a minute — a stop and a read of the same moment go on", async () => {
+      const ctx = setup();
+      await ctx.i.onReady();
+      const answered = takeWrites();
+      answerAfter(() => 20);
+      const starts = Array.from({ length: 6 }, (_, n) => start(ctx, n));
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(httpMock.putJson).toHaveBeenCalledTimes(5);
+      // decision H-14: which limit and for how long, in one line — a seventh start of the same hold adds none
+      const holds = (): string[] =>
+        ctx.i.log.info.mock.calls.map(([m]) => String(m)).filter(m => m.startsWith("The adapter holds"));
+      expect(holds()).toEqual([
+        "The adapter holds commands to Home Connect for 60 s (limit: 5 calls in 1 minute, Home Connect program starts).",
+      ]);
+      const seventh = start(ctx, 6);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(holds()).toHaveLength(1);
+      const stop = ctx.i.apiWrite({ method: "DELETE", path: "/api/homeappliances/ha0/programs/active" });
+      const read = ctx.i.apiGet("/api/x");
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(httpMock.deleteJson).toHaveBeenCalledTimes(1);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(1);
+      // the first start's place frees a minute after its answer — as the fleet judge counts it (heldAt: t − answered < window)
+      await vi.advanceTimersByTimeAsync(answered[0] + 60_000 - Date.now() - 1);
+      expect(httpMock.putJson).toHaveBeenCalledTimes(5);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(httpMock.putJson).toHaveBeenCalledTimes(6);
+      // the seventh at the second start's place, a minute after its answer
+      await vi.advanceTimersByTimeAsync(answered[1] + 60_000 - Date.now() - 1);
+      expect(httpMock.putJson).toHaveBeenCalledTimes(6);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(httpMock.putJson).toHaveBeenCalledTimes(7);
+      await Promise.all([...starts, seventh, stop, read]);
+      // the reads of the same moment went on without a line of their own
+      expect(holds()).toHaveLength(1);
+    });
+
+    it("holds an eleventh token refresh within a minute, never a poll of the sign-in link's code", async () => {
+      const ctx = setup();
+      await ctx.i.onReady();
+      httpMock.postForm.mockClear();
+      httpMock.postForm.mockImplementation(() =>
+        Promise.resolve({ status: 200, ok: true, body: {}, answeredAt: Date.now() }),
+      );
+      const refreshes = Array.from({ length: 11 }, () => signIn(ctx, "refresh_token"));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(httpMock.postForm).toHaveBeenCalledTimes(10);
+      expect(ctx.i.log.info).toHaveBeenCalledWith(
+        "The adapter holds its sign-in requests to Home Connect for 60 s (limit: 10 calls in 1 minute, Home Connect token refresh).",
+      );
+      const polls = Array.from({ length: 3 }, () => signIn(ctx, "urn:ietf:params:oauth:grant-type:device_code"));
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(httpMock.postForm).toHaveBeenCalledTimes(13);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(httpMock.postForm).toHaveBeenCalledTimes(14);
+      await Promise.all([...refreshes, ...polls]);
+    });
+
+    /**
+     * Every read is answered at once with an error, its answer stamped like http.ts does.
+     *
+     * @returns the answer stamps, in their order
+     */
+    const failReads = (): number[] => {
+      const answered: number[] = [];
+      httpMock.getJson.mockImplementation(() => {
+        answered.push(Date.now());
+        return Promise.resolve({ ...failResult(409, { error: "SDK.Error.Refused" }), answeredAt: Date.now() });
+      });
+      return answered;
+    };
+    const holdLines = (ctx: Ctx): string[] =>
+      ctx.i.log.warn.mock.calls.map(([m]) => String(m)).filter(m => m.startsWith("The adapter holds"));
+
+    it("holds every REST request after ten successive error answers until the first leaves the window", async () => {
+      const ctx = setup();
+      await ctx.i.onReady();
+      const answered = failReads();
+      const reads = Array.from({ length: 11 }, (_, n) => ctx.i.apiGet(`/api/e${n}`));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(10);
+      // decision H-14: one line names the limit and the wait
+      expect(holdLines(ctx)).toEqual([
+        "The adapter holds its requests to Home Connect for 10 min (limit: 10 successive calls answered with an error in 10 minutes) — commands in that time are dropped, reads wait for their place.",
+      ]);
+      // a command would act ten minutes late: dropped
+      takeWrites();
+      await expect(
+        ctx.i.apiWrite({ method: "PUT", path: "/api/homeappliances/ha1/settings/X", body: { key: "X", value: 1 } }),
+      ).resolves.toBeUndefined();
+      expect(httpMock.putJson).not.toHaveBeenCalled();
+      // the first error's place frees ten minutes after its answer
+      await vi.advanceTimersByTimeAsync(answered[0] + 600_000 - Date.now() - 1);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(10);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(11);
+      await Promise.all(reads);
+      expect(holdLines(ctx)).toHaveLength(1);
+    });
+
+    it("lets requests go on while an answer without an error ends each series — and never counts the poll of the sign-in link's code", async () => {
+      const ctx = setup();
+      await ctx.i.onReady();
+      let n = 0;
+      httpMock.getJson.mockImplementation(() =>
+        Promise.resolve({
+          ...(++n % 10 === 0 ? okResult() : failResult(404, { error: "SDK.Error.NoProgramActive" })),
+          answeredAt: Date.now(),
+        }),
+      );
+      const reads = Array.from({ length: 30 }, (_, k) => ctx.i.apiGet(`/api/s${k}`));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(30);
+      await Promise.all(reads);
+      // the poll answers "pending" with an error until the user confirms — twelve of them hold nothing
+      httpMock.postForm.mockClear();
+      httpMock.postForm.mockImplementation(() =>
+        Promise.resolve({ status: 400, ok: false, body: { error: "authorization_pending" }, answeredAt: Date.now() }),
+      );
+      const polls = Array.from({ length: 12 }, () => signIn(ctx, "urn:ietf:params:oauth:grant-type:device_code"));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(httpMock.postForm).toHaveBeenCalledTimes(12);
+      await Promise.all(polls);
+      expect(holdLines(ctx)).toEqual([]);
+    });
+
+    it("hands the series of error answers to the next process — a restart within the ten minutes holds the next request", async () => {
+      const first = setup();
+      await first.i.onReady();
+      const answered = failReads();
+      const reads = Array.from({ length: 10 }, (_, n) => first.i.apiGet(`/api/e${n}`));
+      await vi.advanceTimersByTimeAsync(2_000);
+      await Promise.all(reads);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(10);
+      await new Promise<void>(resolve => first.i.onUnload(resolve));
+      const next = setup();
+      await next.i.onReady();
+      const read = next.i.apiGet("/api/after");
+      await vi.advanceTimersByTimeAsync(answered[0] + 600_000 - Date.now() - 1);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(10);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(11);
+      await read;
+    });
+
+    /**
+     * Nine reads answered at once with an error, then one the test answers by hand.
+     *
+     * @returns the answer stamps of the nine, and the hand that answers the tenth
+     */
+    const nineThenOpen = (): { answered: number[]; answerTenth: (res: JsonResult) => void } => {
+      const answered: number[] = [];
+      let answerTenth: (res: JsonResult) => void = () => undefined;
+      httpMock.getJson.mockImplementation(() => {
+        if (answered.length < 9) {
+          answered.push(Date.now());
+          return Promise.resolve({ ...failResult(409, { error: "SDK.Error.Refused" }), answeredAt: Date.now() });
+        }
+        return new Promise<JsonResult>(resolve => (answerTenth = resolve));
+      });
+      return { answered, answerTenth: res => answerTenth(res) };
+    };
+
+    it("goes on at once when a request on its way ends the series, though another request's hold lets the queue sleep", async () => {
+      const ctx = setup();
+      await ctx.i.onReady();
+      httpMock.postForm.mockClear();
+      httpMock.postForm.mockImplementation(() =>
+        Promise.resolve({ status: 200, ok: true, body: {}, answeredAt: Date.now() }),
+      );
+      const refreshes = Array.from({ length: 11 }, () => signIn(ctx, "refresh_token"));
+      await vi.advanceTimersByTimeAsync(1_500);
+      // the eleventh refresh waits about a minute — no REST request, so the series never holds it: the queue sleeps
+      expect(httpMock.postForm).toHaveBeenCalledTimes(10);
+      const { answerTenth } = nineThenOpen();
+      const reads = Array.from({ length: 12 }, (_, n) => ctx.i.apiGet(`/api/s${n}`));
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(10);
+      httpMock.getJson.mockImplementation(() => Promise.resolve({ ...okResult(), answeredAt: Date.now() }));
+      answerTenth({ ...okResult(), answeredAt: Date.now() });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(12);
+      expect(httpMock.postForm).toHaveBeenCalledTimes(10);
+      expect(holdLines(ctx)).toEqual([]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await Promise.all([...refreshes, ...reads]);
+    });
+
+    it("hands no request still on its way at the stop into the series — the judge counts only the answers that came", async () => {
+      const first = setup();
+      await first.i.onReady();
+      nineThenOpen();
+      const reads = Array.from({ length: 10 }, (_, n) => first.i.apiGet(`/api/e${n}`));
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(10);
+      await new Promise<void>(resolve => first.i.onUnload(resolve));
+      void reads;
+      const next = setup();
+      await next.i.onReady();
+      httpMock.getJson.mockImplementation(() => Promise.resolve({ ...okResult(), answeredAt: Date.now() }));
+      const read = next.i.apiGet("/api/after");
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(11);
+      await read;
+    });
+
+    it("hands over the error a request still on its way at the stop got during it — the next process holds the request after the series", async () => {
+      const first = setup();
+      await first.i.onReady();
+      const { answered, answerTenth } = nineThenOpen();
+      const reads = Array.from({ length: 10 }, (_, n) => first.i.apiGet(`/api/e${n}`));
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(10);
+      const stopped = new Promise<void>(resolve => first.i.onUnload(resolve));
+      // the old process still lives when Home Connect answers the tenth with an error
+      answerTenth({ ...failResult(409, { error: "SDK.Error.Refused" }), answeredAt: Date.now() });
+      await stopped;
+      await Promise.all(reads);
+      const next = setup();
+      await next.i.onReady();
+      httpMock.getJson.mockImplementation(() => Promise.resolve({ ...okResult(), answeredAt: Date.now() }));
+      const read = next.i.apiGet("/api/after");
+      await vi.advanceTimersByTimeAsync(answered[0] + 600_000 - Date.now() - 1);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(10);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(httpMock.getJson).toHaveBeenCalledTimes(11);
+      await read;
+    });
+
+    it("hands a program start's place to the next process — a restart within the minute holds the sixth", async () => {
+      const first = setup();
+      await first.i.onReady();
+      takeWrites();
+      await vi.advanceTimersByTimeAsync(0);
+      const starts = Array.from({ length: 5 }, (_, n) => start(first, n));
+      await vi.advanceTimersByTimeAsync(1_000);
+      await Promise.all(starts);
+      expect(httpMock.putJson).toHaveBeenCalledTimes(5);
+      await new Promise<void>(resolve => first.i.onUnload(resolve));
+      const next = setup();
+      await next.i.onReady();
+      const sixth = start(next, 5);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(httpMock.putJson).toHaveBeenCalledTimes(5);
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(httpMock.putJson).toHaveBeenCalledTimes(6);
+      await sixth;
+    });
   });
 });
 
@@ -1558,6 +2604,16 @@ describe("Homeconnect onUnload", () => {
 
     await ctx.auths[0].port.onSignedIn();
     expect(ctx.streams).toHaveLength(0);
+  });
+  it("stops the diagnostics report jobs before reporting done", async () => {
+    // B02: a report still being made ends after its current step, and no message starts a new one (round 165).
+    const ctx = setup();
+    await ctx.i.onReady();
+    const order: string[] = [];
+    const jobs = (ctx.i as unknown as { diagnostics: { stop: () => void } }).diagnostics;
+    jobs.stop = () => order.push("diagnostics stopped");
+    await new Promise<void>(resolve => ctx.i.onUnload(() => (order.push("callback"), resolve())));
+    expect(order).toEqual(["diagnostics stopped", "callback"]);
   });
 });
 
@@ -2064,7 +3120,6 @@ describe("findings of the 2026-09-04 audit", () => {
     // owns its datapoints, so it writes name and explanation itself.
     for (const id of [
       "auth",
-      "auth.session",
       "auth.verificationUrl",
       "auth.signedIn",
       "info",
@@ -2582,8 +3637,7 @@ describe("Homeconnect §7 improvements (2026-09-15)", () => {
       const ctx = setup();
       await ctx.i.onReady();
       httpMock.getJson.mockResolvedValue(okResult());
-      const delay = (ctx.i as unknown as { delay: ReturnType<typeof vi.fn> }).delay;
-      delay.mockClear();
+      ctx.i.setTimeout.mockClear();
       const all = ["/api/a", "/api/b", "/api/c"].map(p => ctx.i.apiGet(p));
       await vi.advanceTimersByTimeAsync(100);
       expect(httpMock.getJson).toHaveBeenCalledTimes(2);
@@ -2591,7 +3645,7 @@ describe("Homeconnect §7 improvements (2026-09-15)", () => {
       expect(httpMock.getJson).toHaveBeenCalledTimes(3);
       await Promise.all(all);
       // One wait per gap: a second hand-out loop would arm its own timer for the same place.
-      expect(delay).toHaveBeenCalledTimes(2);
+      expect(ctx.i.setTimeout.mock.calls.map(([, ms]) => ms)).toEqual([100, 100]);
     } finally {
       vi.useRealTimers();
     }
@@ -2623,14 +3677,13 @@ describe("Homeconnect §7 improvements (2026-09-15)", () => {
       httpMock.getJson.mockResolvedValue(okResult());
       await ctx.i.apiGet("/api/a");
       ctx.i.onUnload(() => undefined);
-      const delay = (ctx.i as unknown as { delay: ReturnType<typeof vi.fn> }).delay;
-      delay.mockClear();
+      ctx.i.setTimeout.mockClear();
       // The gap after /api/a is still open — the adapter's timer refuses during shutdown and its promise would
       // never settle, so the queue must not wait at all.
-      const place = (ctx.i as unknown as { spaceRequests(write?: boolean): Promise<boolean> }).spaceRequests(true);
+      const place = (ctx.i as unknown as { spaceRequests(kind?: string): Promise<unknown> }).spaceRequests("write");
       await vi.advanceTimersByTimeAsync(0);
-      await expect(place).resolves.toBe(false);
-      expect(delay).not.toHaveBeenCalled();
+      await expect(place).resolves.toBeUndefined();
+      expect(ctx.i.setTimeout).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
@@ -3153,7 +4206,7 @@ describe("Homeconnect writes an object only when it changes (tooling round 61)",
     await ctx.i.readOwnObjects();
     ctx.i.extendObject.mockClear();
     await ctx.i.refreshManifestObjects();
-    expect(extended(ctx)).toHaveLength(10);
+    expect(extended(ctx)).toHaveLength(9);
     expect(ctx.i.log.debug).toHaveBeenCalledWith(expect.stringContaining("Could not read the own objects"));
   });
 });
@@ -3291,12 +4344,38 @@ describe("Homeconnect diagnostics report", () => {
         ctx.i as unknown as { reportHost(): { liveReadBlocked(): string | undefined; secrets(): string[] } }
       ).reportHost();
     expect(host().liveReadBlocked()).toBeUndefined();
-    (ctx.i as unknown as { errorStreak: number }).errorStreak = 8;
-    expect(host().liveReadBlocked()).toMatch(/8 error answers in a row/);
-    (ctx.i as unknown as { errorStreak: number }).errorStreak = 0;
+    httpMock.getJson.mockResolvedValue(failResult(409, { error: "SDK.Error.Refused", answeredAt: Date.now() }));
+    for (let n = 0; n < 8; n++) {
+      await ctx.i.apiGet(`/api/homeappliances/${HA}/f${n}`);
+    }
+    expect(host().liveReadBlocked()).toBe("8 error answers in a row — requests wait (Home Connect blocks after 10)");
+    httpMock.getJson.mockResolvedValue({ ...okResult(), answeredAt: Date.now() });
+    await ctx.i.apiGet(`/api/homeappliances/${HA}/ok`);
+    expect(host().liveReadBlocked()).toBeUndefined();
     ctx.i.restBlockedUntil = Date.now() + 40_000;
-    expect(host().liveReadBlocked()).toMatch(/blocks requests for another 4\d s/);
+    expect(host().liveReadBlocked()).toMatch(/Home Connect blocks requests for another 4\d s/);
     ctx.i.restBlockedUntil = 0;
+    // the adapter's own hold of a spent day is no block of Home Connect — and a live read would wait hours for it
+    const inner = ctx.i as unknown as {
+      budget: { restore(kept: { windows: object; earlier: number[] }, now: number, call: object): void };
+      noteLongHold(now: number, waitMs: number, window: object, kind: string): void;
+      spentWindows: Map<string, unknown>;
+    };
+    inner.budget.restore(
+      { windows: {}, earlier: Array.from({ length: 1000 }, (_, k) => Date.now() - 3_600_000 + k) },
+      Date.now(),
+      { host: "api.home-connect.com", method: "GET", path: "/api/homeappliances" },
+    );
+    inner.noteLongHold(
+      Date.now(),
+      3_600_000,
+      { name: "Home Connect REST API", key: "86400", max: 1000, seconds: 86_400 },
+      "read",
+    );
+    expect(host().liveReadBlocked()).toBe(
+      "a request limit is spent (limit: 1000 calls in 1 day) — reads wait for their place",
+    );
+    inner.spentWindows.clear();
     ctx.auths[0].accessToken = undefined;
     expect(host().liveReadBlocked()).toBe("not signed in to Home Connect");
     (ctx.i as unknown as { terminating: boolean }).terminating = true;
@@ -3327,10 +4406,219 @@ describe("Homeconnect diagnostics report", () => {
     expect(secrets).toEqual(expect.arrayContaining(["AT", CLIENT_ID, "sec"]));
   });
 
+  it("reads the sign-in link and Home Connect's last refusal from the own states for the report", async () => {
+    const ctx = await ready();
+    const port = ctx.auths[0].port as {
+      setVerificationUrl(url: string): Promise<void>;
+      setProblem(text: string): Promise<void>;
+    };
+    await port.setVerificationUrl("https://verify.example/?user_code=WXYZ-1234");
+    await port.setProblem("invalid_client: client unknown");
+    const host = (
+      ctx.i as unknown as { reportHost(): { secrets(): string[]; adapterState(): Record<string, unknown> } }
+    ).reportHost();
+    // the link and its code are blanked in the report, and the refusal is told
+    expect(host.secrets()).toEqual(
+      expect.arrayContaining(["https://verify.example/?user_code=WXYZ-1234", "WXYZ-1234"]),
+    );
+    expect(host.adapterState()).toMatchObject({ signInLastError: "invalid_client: client unknown" });
+  });
+
   it("a 429 during the live read pauses every request like any other 429", async () => {
     const ctx = await ready();
     httpMock.getJson.mockResolvedValueOnce(failResult(429, { retryAfterMs: 30_000 }));
     await diag(ctx).readRaw(`/api/homeappliances/${HA}/status`);
     expect(ctx.i.restBlockedUntil).toBeGreaterThan(Date.now() + 20_000);
+  });
+});
+
+// The app access (beta): the instance signs in through the Home Connect app's public client — no Client ID of the
+// user, never the device flow; the settings panel asks for the sign-in page and hands back the pasted address.
+describe("Homeconnect app access (beta)", () => {
+  const APP_SETTINGS = { clientID: "", clientSecret: "", accessMode: "app" };
+  const PASTED = "https://qr.home-connect.com/authorize/prod/?code=UNIQUE-CODE-4711&state=x";
+  const answerOf = (ctx: Ctx): unknown => (ctx.i.sendTo.mock.calls.at(-1) as unknown[] | undefined)?.[2];
+  const ask = (ctx: Ctx, command: string, message: unknown = {}): Promise<void> =>
+    ctx.i.onMessage({ command, message, from: "system.adapter.admin.0", callback: { id: 1, ack: false, time: 0 } });
+  const allLogLines = (ctx: Ctx): string[] =>
+    (["debug", "info", "warn", "error"] as const).flatMap(level =>
+      ctx.i.log[level].mock.calls.map(call => String(call[0])),
+    );
+  beforeEach(async () => {
+    const { mkdtempSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    dataFolder.path = mkdtempSync(join(tmpdir(), "hc-main-app-"));
+  });
+  afterEach(async () => {
+    const { rmSync } = await import("node:fs");
+    rmSync(dataFolder.path, { recursive: true, force: true });
+    dataFolder.path = "";
+  });
+  /**
+   * Put a stored login into the login file, as an earlier run left it.
+   *
+   * @param session the stored (encrypted or legacy) login text
+   */
+  const keepLogin = async (session: string): Promise<void> => {
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(join(dataFolder.path, "login.json"), JSON.stringify({ session }));
+  };
+
+  it("signs in through the app's client without a Client ID", async () => {
+    const ctx = setup(APP_SETTINGS);
+    await ctx.i.onReady();
+    expect(ctx.i.log.warn).not.toHaveBeenCalled();
+    expect(ctx.auths).toHaveLength(1);
+    expect(ctx.auths[0].options).toMatchObject({ mode: "app", baseUrl: "https://api.home-connect.com" });
+    expect(ctx.auths[0].auth.config).toMatchObject({ clientId: APP_CLIENT_ID, flow: "app" });
+    expect(ctx.auths[0].start).toHaveBeenCalledTimes(1);
+  });
+
+  it("takes any other access setting as the developer access", async () => {
+    for (const accessMode of ["foo", 1, undefined, "API"]) {
+      const ctx = setup({ accessMode });
+      await ctx.i.onReady();
+      expect(ctx.auths[0].options).toMatchObject({ mode: "api" });
+      expect(ctx.auths[0].auth.config).toMatchObject({ clientId: CLIENT_ID });
+      expect(ctx.auths[0].auth.config.flow).not.toBe("app");
+    }
+  });
+
+  it("drops a stored login of the other access — a new sign-in on the chosen way follows", async () => {
+    const ctx = setup(APP_SETTINGS);
+    await keepLogin(ctx.i.encrypt(JSON.stringify({ accessToken: "AT", refreshToken: "DEV-RT", mode: "api" })));
+    await ctx.i.onReady();
+    await expect(ctx.auths[0].port.loadRefreshToken()).resolves.toBeUndefined();
+    const { existsSync } = await import("node:fs");
+    expect(existsSync(join(dataFolder.path, "login.json"))).toBe(false);
+    expect(ctx.i.log.info).toHaveBeenCalledWith(
+      "The Home Connect access was changed in the settings — the stored login belongs to the other access, a new sign-in is required.",
+    );
+  });
+
+  it("takes a login without a mode as one of the developer access", async () => {
+    // the previous adapter generation's cleartext login, moved out of auth.session at the update
+    const legacy = setup(APP_SETTINGS);
+    legacy.i.states.set("auth.session", { val: JSON.stringify({ refresh_token: "LEGACY" }), ack: true });
+    await legacy.i.onReady();
+    await expect(legacy.auths[0].port.loadRefreshToken()).resolves.toBeUndefined();
+
+    const api = setup();
+    await keepLogin(api.i.encrypt(JSON.stringify({ accessToken: "AT", refreshToken: "RT" })));
+    await api.i.onReady();
+    await expect(api.auths[0].port.loadRefreshToken()).resolves.toBe("RT");
+
+    const app = setup(APP_SETTINGS);
+    await keepLogin(app.i.encrypt(JSON.stringify({ accessToken: "AT", refreshToken: "APP-RT", mode: "app" })));
+    await app.i.onReady();
+    await expect(app.auths[0].port.loadRefreshToken()).resolves.toBe("APP-RT");
+  });
+
+  it("tests the connection without a Client ID and points at the sign-in page while signed out", async () => {
+    const ctx = setup(APP_SETTINGS);
+    await ctx.i.onReady();
+    httpMock.getJson.mockResolvedValueOnce(okResult({ homeappliances: [] }));
+    await expect(ctx.i.checkConnection()).resolves.toMatchObject({ result: expect.stringContaining("listed 0") });
+    ctx.auths[0].accessToken = undefined;
+    await expect(ctx.i.checkConnection()).resolves.toEqual({
+      error: "Not signed in — open the sign-in page in the settings, sign in and paste the address it ends on.",
+    });
+    await (ctx.auths[0].port.setVerificationUrl as (u: string) => Promise<void>)(
+      "https://api.home-connect.com/security/oauth/authorize?x=1",
+    );
+    await expect(ctx.i.checkConnection()).resolves.toEqual({
+      error: "Not signed in yet — sign in on the sign-in page and paste the address it ends on, then test again.",
+    });
+  });
+
+  it("answers the panel's sign-in page and pasted address through the controller", async () => {
+    const ctx = setup(APP_SETTINGS);
+    await ctx.i.onReady();
+    await ask(ctx, "appSignInLink");
+    expect(answerOf(ctx)).toEqual({ result: "https://api.home-connect.com/security/oauth/authorize?x=1" });
+    await ask(ctx, "appSignInComplete", { address: PASTED });
+    expect(ctx.auths[0].completeAppSignIn).toHaveBeenCalledWith(PASTED);
+    expect(answerOf(ctx)).toEqual({ result: "Signed in to Home Connect." });
+  });
+
+  it("refuses a pasted message without an address before the controller", async () => {
+    const ctx = setup(APP_SETTINGS);
+    await ctx.i.onReady();
+    for (const message of [{}, { address: 42 }, "just text", null]) {
+      await ask(ctx, "appSignInComplete", message);
+      expect(answerOf(ctx)).toEqual({
+        error: "nothing was pasted — paste the address of the page the sign-in ended on",
+      });
+    }
+    expect(ctx.auths[0].completeAppSignIn).not.toHaveBeenCalled();
+  });
+
+  it("answers a refused sign-in step with its reason, without an error line in the log", async () => {
+    const ctx = setup(APP_SETTINGS);
+    await ctx.i.onReady();
+    ctx.auths[0].completeAppSignIn.mockRejectedValueOnce(
+      new AppSignInError("Home Connect refused the sign-in: invalid_grant (code already used)"),
+    );
+    await ask(ctx, "appSignInComplete", { address: PASTED });
+    expect(answerOf(ctx)).toEqual({ error: "Home Connect refused the sign-in: invalid_grant (code already used)" });
+    ctx.auths[0].requestSignIn.mockRejectedValueOnce(
+      new AppSignInError("The instance uses the Home Connect app access — open the sign-in page instead."),
+    );
+    await ask(ctx, "requestSignIn");
+    expect(answerOf(ctx)).toEqual({
+      error: "The instance uses the Home Connect app access — open the sign-in page instead.",
+    });
+    expect(ctx.i.log.error).not.toHaveBeenCalled();
+  });
+
+  it("never writes the pasted address into a log line", async () => {
+    const ctx = setup(APP_SETTINGS);
+    await ctx.i.onReady();
+    await ask(ctx, "appSignInComplete", { address: PASTED });
+    ctx.auths[0].completeAppSignIn.mockRejectedValueOnce(
+      new AppSignInError("no sign-in link is open — request a new one"),
+    );
+    await ask(ctx, "appSignInComplete", { address: PASTED });
+    ctx.auths[0].completeAppSignIn.mockRejectedValueOnce(new Error("objects db down"));
+    await ask(ctx, "appSignInComplete", { address: PASTED });
+    expect(allLogLines(ctx).filter(line => line.includes("UNIQUE-CODE-4711"))).toEqual([]);
+  });
+
+  it("answers the app sign-in in the developer access with the reason", async () => {
+    const noClient = setup({ clientID: "" });
+    await noClient.i.onReady();
+    await ask(noClient, "appSignInLink");
+    expect(answerOf(noClient)).toEqual({
+      error: "The instance runs with the developer access — save the settings first.",
+    });
+  });
+
+  it("names the access, the token times and the form of the pasted address in the report, never a token", async () => {
+    const ctx = setup(APP_SETTINGS);
+    await ctx.i.onReady();
+    ctx.auths[0].tokenInfo.mockReturnValue({
+      mode: "app",
+      scopes: ["Monitor", "Control"],
+      issuedAt: "2026-11-10T10:00:00.000Z",
+      expiresAt: "2026-11-11T10:00:00.000Z",
+      lifetimeAssumed: false,
+    });
+    ctx.auths[0].lastPastedForm = "handedOver";
+    const host = (
+      ctx.i as unknown as {
+        reportHost(): { config(): Record<string, unknown>; adapterState(): Record<string, unknown> };
+      }
+    ).reportHost();
+    expect(host.config()).toMatchObject({ accessMode: "app", clientIdSet: false });
+    expect(host.adapterState()).toMatchObject({
+      token: {
+        mode: "app",
+        scopes: ["Monitor", "Control"],
+        issuedAt: "2026-11-10T10:00:00.000Z",
+        expiresAt: "2026-11-11T10:00:00.000Z",
+      },
+      pastedForm: "handedOver",
+    });
+    expect(JSON.stringify(host.adapterState())).not.toContain('"AT"');
   });
 });

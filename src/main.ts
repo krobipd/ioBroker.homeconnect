@@ -1,22 +1,31 @@
 import { join } from "node:path";
 import * as utils from "@iobroker/adapter-core";
 import { I18n } from "@iobroker/adapter-core";
-import { HomeConnectAuth, extractRefreshToken, type FormPostResult, type StoredToken } from "./lib/oauth";
-import { getJson, postForm, putJson, deleteJson, rateLimitText, type JsonResult } from "./lib/http";
+import {
+  HomeConnectAuth,
+  extractRefreshToken,
+  storedLoginMode,
+  type FormPostResult,
+  type StoredToken,
+  type TokenMode,
+} from "./lib/oauth";
+import { getJson, postForm, putJson, deleteJson, rateLimitText, spokenDuration, type JsonResult } from "./lib/http";
 import { ApplianceSync, type AdapterPort } from "./lib/appliance-sync";
-import { AuthController, type AuthPort } from "./lib/auth-controller";
+import { AppSignInError, AuthController, type AuthOptions, type AuthPort } from "./lib/auth-controller";
+import { APP_CLIENT_ID, NOTHING_PASTED } from "./lib/app-client";
 import { moveAllWithEnums } from "./lib/enum-carry";
 import type { WriteRequest } from "./lib/command-dispatch";
-import { EventStream } from "./lib/event-stream";
+import { EVENTS_PATH, EventStream, type StreamPlace } from "./lib/event-stream";
 import { errText } from "./lib/err-text";
 import { isRecord } from "./lib/pure-helpers";
 import { looksLikeClientId } from "./lib/sign-in-help";
+import { readDataFile, removeDataFile, setAsideDataFile, writeDataFile } from "./lib/data-file";
 import { migrateNativeKeys } from "./lib/native-key-migration";
 import { SETTINGS_MIGRATIONS } from "./lib/settings-migrations";
 import { categorize, restLogKey } from "./lib/log-dedup";
 import { LogOnce } from "./lib/log-once";
-import { declaredLimit, minimumGapMs } from "./lib/api-limits";
-import { readSentTimes, writeSentTimes } from "./lib/request-budget";
+import { counterparts, countsErrors, countsSeries, fits, limitFor, type LimitedCall } from "./lib/api-limits";
+import { heldPlacesOf, RequestBudget, type CountedWindow, type RequestPlace } from "./lib/request-budget";
 import { ObjectMirror, StateMirror } from "./lib/object-mirror";
 import { tText, type I18nKey } from "./lib/i18n";
 import { LogRing } from "./lib/diagnostics/log-ring";
@@ -28,38 +37,117 @@ import { TrafficRecorder } from "./lib/diagnostics/traffic-recorder";
 const DEFAULT_BASE_URL = "https://api.home-connect.com";
 /** Pause REST this long after a 429 that carries no Retry-After header. */
 const RATE_PAUSE_FALLBACK_MS = 60_000;
+/** The datapoint that held the stored login up to 2.0.0-alpha — moved into the login file at start, then deleted. */
+const SESSION_STATE = "auth.session";
+/** The stored login's file in the instance's data folder. */
+const LOGIN_FILE = "login.json";
+/** The name an unreadable login file is kept under instead of being overwritten by the next sign-in. */
+const LOGIN_FILE_ASIDE = "login.unreadable.json";
+/** The places of the last day in the instance's data folder (request-budget.ts). */
+const REQUEST_TIMES_FILE = "request-times.json";
+/** The host every request goes to — the counterparts of src/lib/api-limits.json match it. */
+const API_HOST = new URL(DEFAULT_BASE_URL).host;
 /**
- * Minimum spacing between two REST requests. Home Connect allows 10 requests
- * per second on average (leaky bucket, 20 burst) and answers a breach with a 429 that
- * carries NO Retry-After — the adapter then pauses REST for a whole minute.
- * Decision 27 keeps the single-setting reads strictly sequential, but
- * "sequential" only stays under 10/s while the cloud answers slower than
- * 100 ms; this makes the limit mechanically true on every path. Derived from src/lib/api-limits.json (100 ms) and read
- * where a place is handed out — the declaration is the adapter's only source of its pace (tooling round 140: never the
- * environment, which compact mode shares between the adapters of a host).
+ * A REST read as the limits see it: the kind of request most of the budget goes to, the one Home Connect's daily quota
+ * counts (api-docs → Rate Limiting: "Every HTTPS request to the Home Connect REST API counts toward the daily limit").
  *
- * @returns milliseconds between two requests
+ * @param path the request path
+ * @returns the call
  */
-function requestGapMs(): number {
-  return minimumGapMs();
+function restRead(path = "/api/homeappliances"): LimitedCall {
+  return { host: API_HOST, method: "GET", path };
 }
+/**
+ * Whether a counterpart counts the reads too — its holds say the minute's line ({@link Homeconnect.noteMinuteBudget}) and
+ * the day's ({@link Homeconnect.noteLongHold}); a counterpart of its own (token refresh, program starts and stops, event
+ * channels) holds only its kind.
+ *
+ * @param name the counterpart's name
+ * @returns whether a REST read counts in it
+ */
+function countsReads(name: string): boolean {
+  return counterparts().some(c => c.name === name && fits(restRead(), c.match));
+}
+/** What a held request of a kind is, in the line that names its hold (decision H-14). */
+const HELD_WORDS: Readonly<Record<SlotKind, string>> = {
+  token: "its sign-in requests",
+  write: "commands",
+  stream: "the event stream's connect",
+  read: "reads",
+};
+/** The window of Home Connect's 50 per minute, in seconds. */
+const MINUTE_SECONDS = 60;
+/** The window of Home Connect's 1000 per day, in seconds. */
+const DAY_SECONDS = 86_400;
 /**
  * Home Connect allows 50 requests per minute per application and account and blocks further ones for a minute
- * (api-docs → Rate Limiting, declared in src/lib/api-limits.json). A first read with empty definition caches — the update from 1.x — asks dozens of
- * requests per appliance; the transport holds every request to this budget, the event stream's connect included.
- * The inventory run's pacing hook widens the declaration as the adapter loads it (`test/inventory-pacing-hook.cjs`,
- * never in the installations its limit tests judge).
+ * (api-docs → Rate Limiting, declared in src/lib/api-limits.json). A first read with empty definition caches — the
+ * update from 1.x — asks dozens of requests per appliance; the transport holds every request to this budget, the event
+ * stream's connect included. The inventory run's pacing hook widens the declaration as the adapter loads it
+ * (`test/inventory-pacing-hook.cjs`, never in the installations its limit tests judge).
  *
- * @returns requests allowed in any minute
+ * @returns requests a REST read may make in any minute
  */
 function requestsPerMinute(): number {
-  return declaredLimit(60);
+  return limitFor(restRead(), MINUTE_SECONDS);
 }
 /**
- * Home Connect blocks for ten minutes after ten successive requests that end in an error. Definition reads are
- * optional (a selected program fetches its own later), so they stop two short of the limit.
+ * A limit is spent when its next place frees later than this: a command that cannot go out within it is dropped — one
+ * that went out minutes or hours later would act at a moment nobody chose —, a read waits for its place (nothing reads
+ * again what a dropped read missed), a shorter wait is waited like any other window. Only a window longer than a
+ * minute makes such a wait: the REST API's day, the token refresh's day, the ten minutes of a series of errors.
  */
-const ERROR_STREAK_LIMIT = 8;
+const LONG_HOLD_AFTER_MS = MINUTE_SECONDS * 1000;
+/**
+ * At most this long after a request ends its place reaches the request file — a kill, a crash or a power cut skips
+ * onUnload, and the day's places must still reach the next process (the fleet suite "writes no file for a report"
+ * takes a file the process also writes outside a report for its own record, tooling round 171).
+ */
+const HAND_OVER_EVERY_MS = MINUTE_SECONDS * 1000;
+/**
+ * A limit in words, as Home Connect names its own ("50 calls in 1 minute", "1000 calls in 1 day").
+ *
+ * @param window the window that holds
+ * @returns the words
+ */
+function limitWords(window: CountedWindow): string {
+  const seconds = window.seconds ?? 0;
+  const [count, unit] =
+    seconds % DAY_SECONDS === 0
+      ? [seconds / DAY_SECONDS, "day"]
+      : seconds % 3600 === 0
+        ? [seconds / 3600, "hour"]
+        : seconds % MINUTE_SECONDS === 0
+          ? [seconds / MINUTE_SECONDS, "minute"]
+          : [seconds, "second"];
+  const what = countsSeries(window.key)
+    ? "successive calls answered with an error"
+    : countsErrors(window.key)
+      ? "calls answered with an error"
+      : "calls";
+  return `${window.max} ${what} in ${count} ${unit}${count === 1 ? "" : "s"}`;
+}
+/**
+ * What a request waiting for its place is: a sign-in request, a user's command or the connection test (dropped while
+ * a spent limit holds it), the event stream's connect and a read (both wait for their place).
+ */
+type SlotKind = "token" | "write" | "stream" | "read";
+/**
+ * The queue order: sign-in requests and commands first, then the stream's connect (one request for every live event),
+ * then the reads; in arrival order within each.
+ *
+ * @param kind the request's kind
+ * @returns its rank, lower first
+ */
+function slotRank(kind: SlotKind): number {
+  return kind === "read" ? 2 : kind === "stream" ? 1 : 0;
+}
+/**
+ * Home Connect blocks for ten minutes after ten successive requests that end in an error (declared in
+ * src/lib/api-limits.json, held by the request budget). Definition reads are optional (a selected program fetches its
+ * own later), so they stop this many short of the limit.
+ */
+const ERROR_RESERVE = 2;
 /**
  * An event-stream outage at least this long makes the appliances worth re-reading.
  * Home Connect guarantees NO snapshot after a (re)connect (API research §4.5), so
@@ -133,6 +221,14 @@ const UNSUPPORTED_ANSWERS = new Set(["SDK.Error.UnsupportedProgram"]);
  */
 const NOT_READY_ANSWERS = new Set(["SDK.Error.HomeAppliance.Connection.Initialization.Failed"]);
 
+/** The settings panel's sign-in commands — both accesses' steps, each answered by {@link Homeconnect.answerSignIn}. */
+const SIGN_IN_COMMANDS: ReadonlySet<string> = new Set([
+  "requestSignIn",
+  "resetLogin",
+  "appSignInLink",
+  "appSignInComplete",
+]);
+
 /**
  * ioBroker.homeconnect — Home Connect / BSH home appliances (Bosch, Siemens,
  * NEFF, Gaggenau) via the Home Connect cloud API. Greenfield TypeScript rewrite:
@@ -146,8 +242,11 @@ class Homeconnect extends utils.Adapter {
   // REST paths and the teardown are testable without a network. Behaviour is
   // unchanged — same constructors, same arguments.
   private makeSync: (port: AdapterPort) => ApplianceSync = port => new ApplianceSync(port);
-  private makeAuthController: (auth: HomeConnectAuth, port: AuthPort) => AuthController = (auth, port) =>
-    new AuthController(auth, port);
+  private makeAuthController: (auth: HomeConnectAuth, port: AuthPort, options: AuthOptions) => AuthController = (
+    auth,
+    port,
+    options,
+  ) => new AuthController(auth, port, options);
   private makeEventStream: (deps: ConstructorParameters<typeof EventStream>[0]) => EventStream = deps =>
     new EventStream(deps);
 
@@ -179,20 +278,43 @@ class Homeconnect extends utils.Adapter {
   private readonly stateMirror = new StateMirror();
   /** The start has read its own objects and states: from here on a marker write compares in memory. */
   private ownStatesRead = false;
-  /** Send times of the requests within the last minute (see {@link requestsPerMinute}). */
-  private sentAt: number[] = [];
-  /** Where the send times of the last minute outlive a restart (request-budget.ts); empty until onReady knows it. */
-  private budgetFile = "";
-  /** Epoch-ms of the last request sent (see {@link requestGapMs}). */
-  private lastSentAt = 0;
-  /** Requests waiting for their place; a user's write stands before every waiting read. */
-  private readonly slotQueue: Array<{ write: boolean; resolve: (go: boolean) => void }> = [];
+  /** The places of the requests that still count in a window of a counterpart of src/lib/api-limits.json. */
+  private readonly budget = new RequestBudget(counterparts);
+  /**
+   * The instance's data folder ("" until onReady knows it): the login file and the places of the last day, which outlive
+   * a restart there (request-budget.ts).
+   */
+  private dataDir = "";
+  /** A login the move out of `auth.session` could not write into the file — this run still signs in with it. */
+  private unmovedSession: string | undefined;
+  /** The hand-over that follows a request's end within {@link HAND_OVER_EVERY_MS}, while one is due. */
+  private handOverTimer: ioBroker.Timeout | undefined;
+  /** When the next place of a command or a read frees, as the latest long hold measured it ({@link noteLongHold}). */
+  private longHoldUntil = 0;
+  /** Per window that held a request long ({@link noteLongHold}), when its next place frees as that hold measured it. */
+  private readonly holdUntil = new Map<string, number>();
+  /**
+   * The spent windows — each from its first long hold until it has a minute's requests free again, a window of errors
+   * until its series is over — with the kind of request it holds: a window of a day holds either sign-in requests (the
+   * token refresh's) or commands and reads.
+   */
+  private readonly spentWindows = new Map<string, { window: CountedWindow; kind: SlotKind }>();
+  /** Requests waiting for their place, in {@link slotRank} order. */
+  private readonly slotQueue: Array<{
+    kind: SlotKind;
+    call: LimitedCall;
+    resolve: (place: RequestPlace | undefined) => void;
+  }> = [];
   /** Whether {@link pumpSlots} is handing out places right now. */
   private pumping = false;
+  /** Ends the queue's current wait early — a request that now stands first is judged at once. */
+  private wakePump: (() => void) | undefined;
+  /** When the queue's current wait ends (epoch ms). */
+  private pumpWakeAt = 0;
+  /** Sign-in requests waiting out a pause of Home Connect; the stop ends their wait. */
+  private readonly pauseWaits = new Set<() => void>();
   /** Whether this run already said that the request budget spreads the reads out. */
   private budgetNoted = false;
-  /** Successive requests that ended in an error (see {@link ERROR_STREAK_LIMIT}). */
-  private errorStreak = 0;
   /**
    * Set the moment onUnload runs. The sign-in/sync chain is fire-and-forget; on
    * a stop right after start it would otherwise keep syncing past the teardown
@@ -266,8 +388,11 @@ class Homeconnect extends utils.Adapter {
       await this.readOwnObjects();
       await this.readOwnStates();
       this.ownStatesRead = true;
-      // Before the first request: the minute a previous process spent still counts — Home Connect counts per account.
+      this.dataDir = this.findDataFolder();
+      // Before the first request: the day a previous process spent still counts — Home Connect counts per account.
       this.takeOverRequestBudget();
+      // Before the sign-in: a login still in the datapoint auth.session moves into its file, once.
+      await this.moveSessionToFile();
       // Whatever goes offline at a stop goes offline at the start too: after a
       // crash, a kill or a power cut the teardown never ran, and nothing else
       // would correct a green marker until a sign-in succeeds — which can take
@@ -322,6 +447,17 @@ class Homeconnect extends utils.Adapter {
         }
       }
 
+      if (this.accessMode() === "app") {
+        // The app access (beta): the Home Connect app's public client, no Client ID of the user (H-11).
+        this.log.debug("sign-in through the Home Connect app's client (app access, beta)");
+        const auth = new HomeConnectAuth(
+          { clientId: APP_CLIENT_ID, baseUrl: DEFAULT_BASE_URL, flow: "app" },
+          (path, form) => this.sendForm(path, form),
+        );
+        this.authCtl = this.makeAuthController(auth, this.makeAuthPort(), { mode: "app", baseUrl: DEFAULT_BASE_URL });
+        await this.authCtl.start();
+        return;
+      }
       // Pasted from the portal, a Client ID often carries a space or a line break at an end.
       const clientId = typeof this.config.clientID === "string" ? this.config.clientID.trim() : "";
       const clientSecret = typeof this.config.clientSecret === "string" ? this.config.clientSecret.trim() : "";
@@ -341,7 +477,7 @@ class Homeconnect extends utils.Adapter {
       const auth = new HomeConnectAuth({ clientId, clientSecret, baseUrl: DEFAULT_BASE_URL }, (path, form) =>
         this.sendForm(path, form),
       );
-      this.authCtl = this.makeAuthController(auth, this.makeAuthPort());
+      this.authCtl = this.makeAuthController(auth, this.makeAuthPort(), { mode: "api", baseUrl: DEFAULT_BASE_URL });
       await this.authCtl.start();
     } catch (e) {
       this.log.error(`onReady failed: ${errText(e)}`);
@@ -381,11 +517,6 @@ class Homeconnect extends utils.Adapter {
       if (!own.covers("auth", patch)) {
         await this.extendObject("auth", patch);
         own.wrote("auth", patch);
-      }
-      patch = text("session", "sessionDesc");
-      if (!own.covers("auth.session", patch)) {
-        await this.extendObject("auth.session", patch);
-        own.wrote("auth.session", patch);
       }
       patch = text("verificationUrl", "verificationUrlDesc");
       if (!own.covers("auth.verificationUrl", patch)) {
@@ -478,32 +609,32 @@ class Homeconnect extends utils.Adapter {
   }
 
   /**
-   * One sign-in request (device code, token poll, refresh): it goes to the same host Home Connect counts per minute,
-   * so it takes a place in the request budget — ahead of waiting reads, like a user's write.
+   * One sign-in request (device code, token poll, refresh): it goes to the same host Home Connect counts, so it takes a
+   * place in the request budget — ahead of waiting reads, like a user's write — in every counterpart it fits: the
+   * host's windows, and for a refresh the token endpoint's own (10 a minute, 100 a day). The REST API's day does not
+   * count it (api-docs: "Every HTTPS request to the Home Connect REST API counts toward the daily limit").
    *
    * @param path the OAuth endpoint path
    * @param form the form fields
    * @returns the answer, or a transport failure when the adapter shut down while it waited
    */
   private async sendForm(path: string, form: Record<string, string>): Promise<FormPostResult> {
-    // A rate pause holds the whole host — a token renewal waits for it like any request (fleet suite D21: after a 429
-    // with retry-after 60, no call before the minute is up).
+    // A rate pause of Home Connect holds the whole host — a token renewal waits for it like any request (fleet suite
+    // D21: after a 429 with retry-after 60, no call before the minute is up). The stop ends the wait.
     const paused = this.restBlockedUntil - Date.now();
     if (paused > 0 && !this.terminating) {
-      try {
-        await this.delay(paused);
-      } catch {
-        // the adapter's timer refuses during shutdown — nothing may go out then
-      }
+      await this.waitOutPause(paused);
     }
-    if (this.terminating || !(await this.spaceRequests(true))) {
+    const call: LimitedCall = { host: API_HOST, method: "POST", path, body: new URLSearchParams(form).toString() };
+    const place = this.terminating ? undefined : await this.spaceRequests("token", call);
+    if (!place) {
       return {
         status: 0,
         ok: false,
         body: { error: "network_error", error_description: "the adapter is shutting down" },
       };
     }
-    const res = await this.sent(postForm(DEFAULT_BASE_URL, path, form));
+    const res = await this.sent(place, postForm(DEFAULT_BASE_URL, path, form));
     // the body carries the tokens — the report gets the status and the OAuth code only
     const code = isRecord(res.body) && typeof res.body.error === "string" ? res.body.error : undefined;
     this.recorder.token(path, res.status, code);
@@ -514,22 +645,49 @@ class Homeconnect extends utils.Adapter {
   }
 
   /**
-   * Take over the send times of the last minute a previous process of this instance left in its data folder.
+   * The instance's data folder (`common.dataFolder`, so a backup carries it).
+   *
+   * @returns its absolute path, or "" when it cannot be found
    */
-  private takeOverRequestBudget(): void {
+  private findDataFolder(): string {
     try {
-      this.budgetFile = join(utils.getAbsoluteInstanceDataDir(this), "request-times.json");
-      this.sentAt = readSentTimes(this.budgetFile, Date.now());
-      this.lastSentAt = this.sentAt.at(-1) ?? 0;
+      return utils.getAbsoluteInstanceDataDir(this);
     } catch (e) {
-      this.log.debug(`Could not read the request budget of the previous run: ${errText(e)}`);
+      this.log.debug(`Could not find the instance's data folder: ${errText(e)}`);
+      return "";
     }
   }
 
-  /** Leave the send times of the last minute for the next process of this instance. */
+  /**
+   * Take over the places of the last day a previous process of this instance left in its data folder.
+   */
+  private takeOverRequestBudget(): void {
+    if (!this.dataDir) {
+      return;
+    }
+    // Nothing there, or a file that cannot be read: the run starts with a full budget, and the next hand-over writes it.
+    const read = readDataFile(this.dataDir, REQUEST_TIMES_FILE);
+    if (read.error !== undefined) {
+      this.log.debug(`Could not read the request budget of the previous run: ${read.error}`);
+    }
+    const now = Date.now();
+    this.budget.restore(heldPlacesOf(read.value, now), now, restRead());
+  }
+
+  /**
+   * Leave the places that still count for the next process of this instance, per counterpart and window: each counts
+   * from its answer, else its send, and a request still on its way from now. While the adapter runs, a request's place
+   * reaches the file within {@link HAND_OVER_EVERY_MS} ({@link settlePlace}); the stop hands over at its start, again
+   * whenever a request ends after that — Home Connect counts a request at the latest when it answers, and an answer that
+   * reaches this process after the stop would otherwise count from the stop, up to its delay too early for the next
+   * process — and once more right before it reports done.
+   */
   private handOverRequestBudget(): void {
+    if (!this.dataDir) {
+      return;
+    }
     try {
-      writeSentTimes(this.budgetFile, this.sentAt, Date.now());
+      writeDataFile(this.dataDir, REQUEST_TIMES_FILE, { windows: this.budget.heldPlaces(Date.now()) });
     } catch (e) {
       this.log.debug(`Could not keep the request budget for the next run: ${errText(e)}`);
     }
@@ -663,7 +821,7 @@ class Homeconnect extends utils.Adapter {
       getEnums: async () => (await this.getForeignObjectsAsync("enum.*", "enum")) ?? {},
       deleteTreeCarryingEnums: (root, carry) => this.deleteTreeCarryingEnums(root, carry),
       apiGet: path => this.apiGet(path),
-      errorBudgetLeft: () => this.errorStreak < ERROR_STREAK_LIMIT,
+      errorBudgetLeft: () => this.errorBudgetLeft(Date.now()),
       apiWrite: req => this.apiWrite(req),
       setTimer: (cb, ms) => this.setTimeout(cb, ms),
       clearTimer: handle => this.clearTimeout(handle as ioBroker.Timeout),
@@ -714,12 +872,22 @@ class Homeconnect extends utils.Adapter {
     }
   }
 
+  /**
+   * The way this instance signs in: only the setting `app` chooses the app access (beta); anything else, also a missing
+   * or mistyped value, is the developer access.
+   *
+   * @returns the access mode
+   */
+  private accessMode(): TokenMode {
+    return this.config.accessMode === "app" ? "app" : "api";
+  }
+
   /** Build the port the AuthController drives the sign-in lifecycle through. */
   private makeAuthPort(): AuthPort {
     return {
       log: this.log,
       loadRefreshToken: () => this.loadRefreshToken(),
-      saveToken: token => this.saveToken(token),
+      saveToken: token => Promise.resolve().then(() => this.saveToken(token)),
       setVerificationUrl: async url => {
         await this.setStateRemembered("auth.verificationUrl", { val: url, ack: true });
       },
@@ -730,9 +898,7 @@ class Homeconnect extends utils.Adapter {
       setProblem: async text => {
         await this.setStateIfChanged("auth.lastError", { val: text, ack: true });
       },
-      clearStoredLogin: async () => {
-        await this.setStateRemembered("auth.session", { val: "", ack: true });
-      },
+      clearStoredLogin: () => this.clearStoredLogin(),
       notify: message => this.notifyUser(message),
       onSignedIn: () => this.onAuthenticated(),
       setTimer: (cb, ms) => this.setTimeout(cb, ms),
@@ -743,45 +909,146 @@ class Homeconnect extends utils.Adapter {
   }
 
   /**
-   * Read the refresh token out of `auth.session`, handling both our own encrypted
+   * The stored login lives as a file in the instance's data folder (fleet standard, Werkbank round 173 R173-13: a
+   * secret the adapter creates is never a datapoint; every access goes through the fleet master `data-file.ts`). Up to
+   * 2.0.0-alpha it stood in the datapoint `auth.session`: its value moves into the file once — the previous adapter
+   * generation's cleartext JSON encrypted on the way — and the datapoint is deleted. A file that already holds a login is
+   * newer and stays. When the file cannot be written, the datapoint stays for the next start and this run keeps the login
+   * in memory.
+   */
+  private async moveSessionToFile(): Promise<void> {
+    const held = this.stateMirror.held(this.objectMirror.fullId(SESSION_STATE))?.val;
+    const session = typeof held === "string" ? held : "";
+    if (session.length > 0 && this.storedSession() === undefined) {
+      try {
+        this.writeSession(extractRefreshToken(session) ? this.encrypt(session) : session);
+      } catch (e) {
+        this.unmovedSession = session;
+        this.log.warn(
+          `Could not move the stored Home Connect login into the instance's data folder (${errText(e)}) — it stays where it is until the next start.`,
+        );
+        return;
+      }
+    }
+    if (this.objectMirror.has(SESSION_STATE)) {
+      await this.delObjectAsync(SESSION_STATE);
+      this.objectMirror.forget(SESSION_STATE);
+      this.stateMirror.forget(this.objectMirror.fullId(SESSION_STATE), false);
+    }
+  }
+
+  /**
+   * The login text in the login file. A file that cannot be read is set aside — kept for a look instead of being
+   * overwritten by the next sign-in — and counts as no login, like a file of another form.
+   *
+   * @returns the stored (encrypted) login text, or undefined
+   */
+  private storedSession(): string | undefined {
+    if (!this.dataDir) {
+      return undefined;
+    }
+    const read = readDataFile(this.dataDir, LOGIN_FILE);
+    if (read.error !== undefined) {
+      let kept = "";
+      try {
+        setAsideDataFile(this.dataDir, LOGIN_FILE, LOGIN_FILE_ASIDE);
+        kept = ` — the file was kept as ${LOGIN_FILE_ASIDE}`;
+      } catch (e) {
+        this.log.debug(`Could not set the unreadable login file aside: ${errText(e)}`);
+      }
+      this.log.warn(
+        `The stored Home Connect login could not be read (${read.error})${kept}; a new sign-in is required.`,
+      );
+      return undefined;
+    }
+    const session = isRecord(read.value) ? read.value.session : undefined;
+    return typeof session === "string" && session.length > 0 ? session : undefined;
+  }
+
+  /**
+   * Store the encrypted login text in the login file.
+   *
+   * @param session the encrypted login text
+   * @throws {Error} when the data folder is unknown or the file cannot be written
+   */
+  private writeSession(session: string): void {
+    if (!this.dataDir) {
+      throw new Error("the instance's data folder is unknown");
+    }
+    writeDataFile(this.dataDir, LOGIN_FILE, { session });
+  }
+
+  /**
+   * Read the refresh token out of the login file, handling both our own encrypted
    * format and the previous adapter's cleartext JSON (so a version update keeps the login).
    *
    * @returns the refresh token, or undefined if none is stored
    */
   private async loadRefreshToken(): Promise<string | undefined> {
-    const state = await this.readState("auth.session");
-    const raw = typeof state?.val === "string" ? state.val : "";
+    const raw = this.storedSession() ?? this.unmovedSession ?? "";
     // Fast exit for the common "never signed in" case. (Both readers below would
     // also return undefined for "", so this is clarity, not a guard.)
     if (raw.length === 0) {
       return undefined;
     }
-    // Previous adapter: cleartext JSON — extractRefreshToken reads it directly.
-    const direct = extractRefreshToken(raw);
-    if (direct) {
-      return direct;
+    // Previous adapter: cleartext JSON — extractRefreshToken reads it directly. Our format: encrypted JSON.
+    let plain = raw;
+    if (!extractRefreshToken(raw)) {
+      try {
+        plain = this.decrypt(raw);
+      } catch {
+        // Encrypted with another installation's secret — the ioBroker data was moved to a new
+        // system, or restored from a backup of another one. Unreadable is not the same as absent:
+        // the user is told why a sign-in is asked for again.
+        this.log.warn(
+          "The stored Home Connect login cannot be read on this system (it was saved by another ioBroker installation) — a new sign-in is required.",
+        );
+        return undefined;
+      }
     }
-    // Our format: encrypted JSON.
-    try {
-      return extractRefreshToken(this.decrypt(raw));
-    } catch {
-      // Encrypted with another installation's secret — the ioBroker data was moved to a new
-      // system, or restored from a backup of another one. Unreadable is not the same as absent:
-      // the user is told why a sign-in is asked for again.
-      this.log.warn(
-        "The stored Home Connect login cannot be read on this system (it was saved by another ioBroker installation) — a new sign-in is required.",
-      );
-      return undefined;
-    }
+    const token = extractRefreshToken(plain);
+    return token && (await this.ofThisAccess(plain)) ? token : undefined;
   }
 
   /**
-   * Persist a freshly obtained token, encrypted.
+   * Whether a stored login belongs to the access the settings choose. A login of the other access cannot sign in on
+   * this one (another client): it is dropped once, and a new sign-in on the chosen way follows.
+   *
+   * @param plain the stored login text, decrypted
+   * @returns true when it may be used
+   */
+  private async ofThisAccess(plain: string): Promise<boolean> {
+    if (storedLoginMode(plain) === this.accessMode()) {
+      return true;
+    }
+    this.log.info(
+      "The Home Connect access was changed in the settings — the stored login belongs to the other access, a new sign-in is required.",
+    );
+    await this.clearStoredLogin();
+    return false;
+  }
+
+  /**
+   * Persist a freshly obtained token, encrypted, in the login file.
    *
    * @param token the token to store
    */
-  private async saveToken(token: StoredToken): Promise<void> {
-    await this.setStateRemembered("auth.session", { val: this.encrypt(JSON.stringify(token)), ack: true });
+  private saveToken(token: StoredToken): void {
+    this.writeSession(this.encrypt(JSON.stringify(token)));
+    this.unmovedSession = undefined;
+  }
+
+  /**
+   * Forget the stored login: the file, and a login the move could not take out of `auth.session` yet.
+   */
+  private async clearStoredLogin(): Promise<void> {
+    if (this.dataDir) {
+      removeDataFile(this.dataDir, LOGIN_FILE);
+    }
+    if (this.unmovedSession !== undefined) {
+      this.unmovedSession = undefined;
+      await this.setStateRemembered(SESSION_STATE, { val: "", ack: true });
+    }
   }
 
   /**
@@ -806,13 +1073,24 @@ class Homeconnect extends utils.Adapter {
       if (this.terminating) {
         return;
       }
+      // The event stream opens right after the appliance list, before the appliances
+      // are read (krobi 2026-11-05 18:50, "Strom zuerst"): an event cannot be read
+      // afterwards, and the first read of four appliances took a minute (tester
+      // report 2026-10-23). Without a list it opens after the subscription below.
+      let streamOpened = false;
+      const openStream = (): void => {
+        if (!streamOpened && !this.terminating) {
+          streamOpened = true;
+          this.startEventStream();
+        }
+      };
       // The appliance read gets its own catch: a failure there must not cost the
       // write path and the live updates. Before, a single broken response ended
       // the chain right here — the instance stayed signed in, with no event
       // stream and no state subscription, until the next restart.
       if (sync) {
         try {
-          await sync.syncAppliances();
+          await sync.syncAppliances(openStream);
         } catch (e) {
           if (this.terminating) {
             this.log.debug(`start-up chain stopped at the ${current}: ${errText(e)}`);
@@ -826,7 +1104,7 @@ class Homeconnect extends utils.Adapter {
       }
       current = "state subscription";
       await this.subscribeStatesAsync("*");
-      this.startEventStream();
+      openStream();
     } catch (e) {
       if (this.terminating) {
         this.log.debug(`start-up chain stopped at the ${current}: ${errText(e)}`);
@@ -865,8 +1143,10 @@ class Homeconnect extends utils.Adapter {
       onUnauthorized: () => this.authCtl?.refreshNow() ?? Promise.resolve(false),
       // One daily quota for the stream and REST: a 429 on the stream pauses REST too.
       onRateLimited: ms => this.armRatePause(ms),
-      takeSlot: () => this.spaceRequests(),
-      markSent: () => this.markSent(),
+      takeSlot: () =>
+        this.spaceRequests("stream", restRead(EVENTS_PATH)).then(place =>
+          place ? this.streamPlace(place) : undefined,
+        ),
       log: (level, msg) => this.log[level](msg),
       setTimer: (cb, ms) => this.setTimeout(cb, ms),
       clearTimer: handle => this.clearTimeout(handle as ioBroker.Timeout),
@@ -993,7 +1273,8 @@ class Homeconnect extends utils.Adapter {
 
   /**
    * Messages from the settings panel: "Test connection" (`checkConnection`),
-   * "Request a new sign-in link" (`requestSignIn`) and "Reset sign-in" (`resetLogin`).
+   * "Request a new sign-in link" (`requestSignIn`), "Reset sign-in" (`resetLogin`) and, in the app access (beta),
+   * "Open the sign-in page" (`appSignInLink`) and "Finish the sign-in" (`appSignInComplete` with `{ address }`).
    * Async body with a top-level try/catch; every command answers, so the panel
    * never waits on a message that fell through.
    *
@@ -1015,11 +1296,8 @@ class Homeconnect extends utils.Adapter {
         }
         return;
       }
-      if (obj.command === "requestSignIn" || obj.command === "resetLogin") {
-        const authCtl = this.authCtl;
-        const answer = authCtl
-          ? { result: obj.command === "resetLogin" ? await authCtl.resetLogin() : await authCtl.requestSignIn() }
-          : { error: "No Client ID configured — enter it above and save first." };
+      if (SIGN_IN_COMMANDS.has(obj.command)) {
+        const answer = await this.answerSignIn(obj.command, obj.message);
         if (obj.callback) {
           this.sendTo(obj.from, obj.command, answer, obj.callback);
         }
@@ -1037,6 +1315,48 @@ class Homeconnect extends utils.Adapter {
   }
 
   /**
+   * One sign-in step the settings panel asked for. A step that cannot go on answers with its reason and writes no
+   * error line — the panel shows it; the pasted address reaches no log line at all.
+   *
+   * @param command the panel's command (one of {@link SIGN_IN_COMMANDS})
+   * @param message the message body (unchecked)
+   * @returns `{ result }` or `{ error }` (the admin's sendTo contract)
+   */
+  private async answerSignIn(command: string, message: unknown): Promise<{ result: string } | { error: string }> {
+    const authCtl = this.authCtl;
+    if (!authCtl) {
+      if (this.accessMode() === "app") {
+        return { error: "The sign-in did not start — look at the adapter's log." };
+      }
+      return command === "appSignInLink" || command === "appSignInComplete"
+        ? { error: "The instance runs with the developer access — save the settings first." }
+        : { error: tText("ctNoClientId") };
+    }
+    try {
+      switch (command) {
+        case "resetLogin":
+          return { result: await authCtl.resetLogin() };
+        case "appSignInLink":
+          return { result: await authCtl.appSignInLink() };
+        case "appSignInComplete": {
+          const address = isRecord(message) ? message.address : undefined;
+          if (typeof address !== "string") {
+            return { error: NOTHING_PASTED };
+          }
+          return { result: await authCtl.completeAppSignIn(address) };
+        }
+        default:
+          return { result: await authCtl.requestSignIn() };
+      }
+    } catch (e) {
+      if (e instanceof AppSignInError) {
+        return { error: errText(e) };
+      }
+      throw e;
+    }
+  }
+
+  /**
    * The connection test behind the settings panel's button. Every word of the
    * answer is backed by something actually checked right now: a real request
    * to Home Connect with the current token (refreshed once on a 401), the
@@ -1047,14 +1367,17 @@ class Homeconnect extends utils.Adapter {
    * @returns `{ result }` on success, `{ error }` otherwise (the admin's sendTo contract)
    */
   private async checkConnection(): Promise<{ result: string } | { error: string }> {
-    if (typeof this.config.clientID !== "string" || this.config.clientID.trim().length === 0) {
+    const app = this.accessMode() === "app";
+    if (!app && (typeof this.config.clientID !== "string" || this.config.clientID.trim().length === 0)) {
       return { error: tText("ctNoClientId") };
     }
     if (!this.authCtl?.accessToken) {
       const url = (await this.getStateAsync("auth.verificationUrl"))?.val;
-      return {
-        error: typeof url === "string" && url.length > 0 ? tText("ctNotSignedInLink") : tText("ctNotSignedIn"),
-      };
+      const linkOpen = typeof url === "string" && url.length > 0;
+      if (app) {
+        return { error: linkOpen ? tText("ctAppNotSignedInLink") : tText("ctAppNotSignedIn") };
+      }
+      return { error: linkOpen ? tText("ctNotSignedInLink") : tText("ctNotSignedIn") };
     }
     if (Date.now() < this.restBlockedUntil) {
       const seconds = Math.ceil((this.restBlockedUntil - Date.now()) / 1000);
@@ -1062,17 +1385,21 @@ class Homeconnect extends utils.Adapter {
     }
     const sent = this.authCtl.accessToken;
     // The test request takes a slot like every other request and a 429 pauses REST like on every other path.
-    if (!(await this.spaceRequests(true))) {
-      return { error: tText("ctShuttingDown") };
+    const place = await this.spaceRequests("write", restRead());
+    if (!place) {
+      // refused while a spent limit holds (pumpSlots) — the wait until its next place frees
+      return this.terminating
+        ? { error: tText("ctShuttingDown") }
+        : { error: tText("ctRatePaused", Math.max(1, Math.ceil((this.longHoldUntil - Date.now()) / 1000))) };
     }
-    let res = await this.sent(getJson(DEFAULT_BASE_URL, "/api/homeappliances", sent, this.acceptLanguage()));
+    let res = await this.sent(place, getJson(DEFAULT_BASE_URL, "/api/homeappliances", sent, this.acceptLanguage()));
     if (res.status === 401) {
       const fresh = await this.tokenAfter401(sent);
-      if (fresh && (await this.spaceRequests(true))) {
-        res = await this.sent(getJson(DEFAULT_BASE_URL, "/api/homeappliances", fresh, this.acceptLanguage()));
+      const again = fresh ? await this.spaceRequests("write", restRead()) : undefined;
+      if (fresh && again) {
+        res = await this.sent(again, getJson(DEFAULT_BASE_URL, "/api/homeappliances", fresh, this.acceptLanguage()));
       }
     }
-    this.countAnswer(res);
     this.record("GET", "/api/homeappliances", res);
     if (res.status === 429) {
       this.armRatePause(res.retryAfterMs ?? RATE_PAUSE_FALLBACK_MS);
@@ -1134,17 +1461,22 @@ class Homeconnect extends utils.Adapter {
    */
   private async readRaw(path: string): Promise<LiveAnswer> {
     const token = this.authCtl?.accessToken;
-    if (this.terminating || !token || Date.now() < this.restBlockedUntil || !(await this.spaceRequests())) {
+    // Never queued behind a spent limit: a read would wait minutes or hours for its place, the report must not (decision 50).
+    const place =
+      this.terminating || !token || Date.now() < this.restBlockedUntil || this.limitSpent(Date.now())
+        ? undefined
+        : await this.spaceRequests("read", restRead(path));
+    if (!token || !place) {
       return { path, status: 0, error: "no request went out" };
     }
-    let res = await this.sent(getJson(DEFAULT_BASE_URL, path, token, this.acceptLanguage()));
+    let res = await this.sent(place, getJson(DEFAULT_BASE_URL, path, token, this.acceptLanguage()));
     if (res.status === 401) {
       const fresh = await this.tokenAfter401(token);
-      if (fresh && (await this.spaceRequests())) {
-        res = await this.sent(getJson(DEFAULT_BASE_URL, path, fresh, this.acceptLanguage()));
+      const again = fresh ? await this.spaceRequests("read", restRead(path)) : undefined;
+      if (fresh && again) {
+        res = await this.sent(again, getJson(DEFAULT_BASE_URL, path, fresh, this.acceptLanguage()));
       }
     }
-    this.countAnswer(res);
     if (res.status === 429) {
       this.armRatePause(res.retryAfterMs ?? RATE_PAUSE_FALLBACK_MS);
     }
@@ -1192,6 +1524,7 @@ class Homeconnect extends utils.Adapter {
           connected: a.reachable && this.signedIn && this.streamUp,
         })),
       config: () => ({
+        accessMode: this.accessMode(),
         clientIdSet: typeof this.config.clientID === "string" && this.config.clientID.trim().length > 0,
         clientIdForm: looksLikeClientId(String(this.config.clientID ?? "").trim()),
         clientSecretSet: typeof this.config.clientSecret === "string" && this.config.clientSecret.length > 0,
@@ -1206,15 +1539,22 @@ class Homeconnect extends utils.Adapter {
             this.streamDownSince !== undefined ? new Date(this.streamDownSince).toISOString() : undefined,
           streamLastError: this.eventStream?.lastError,
           restPausedForS: this.restBlockedUntil > now ? Math.ceil((this.restBlockedUntil - now) / 1000) : 0,
-          requestsLastMinute: this.sentAt.filter(t => now - t < 60_000).length,
-          errorStreak: this.errorStreak,
+          requestsLastMinute: this.heldIn(now, MINUTE_SECONDS),
+          requestsLastDay: this.heldIn(now, DAY_SECONDS),
+          limitSpent: this.limitSpent(now),
+          limitPlaceFreesInS: this.longHoldUntil > now ? Math.ceil((this.longHoldUntil - now) / 1000) : 0,
+          errorStreak: this.errorSeries(now).held,
           lastReconnectSync: this.lastReconnectSync > 0 ? new Date(this.lastReconnectSync).toISOString() : undefined,
-          signInLastError: this.stateMirror.held("auth.lastError")?.val,
+          signInLastError: this.stateMirror.held(this.objectMirror.fullId("auth.lastError"))?.val,
+          // kind and times of the token, never a token; how the last pasted address carried its code, never the code
+          token: this.authCtl?.tokenInfo(),
+          pastedForm: this.authCtl?.lastPastedForm,
         };
       },
       applianceState: id => this.sync?.reportState(id) ?? {},
       secrets: () => {
-        const link = this.stateMirror.held("auth.verificationUrl")?.val;
+        // the mirror holds the own states by full id
+        const link = this.stateMirror.held(this.objectMirror.fullId("auth.verificationUrl"))?.val;
         const userCode = typeof link === "string" ? /[?&](?:user_)?code=([^&]+)/.exec(link)?.[1] : undefined;
         return [
           this.authCtl?.accessToken ?? "",
@@ -1235,8 +1575,12 @@ class Homeconnect extends utils.Adapter {
         if (this.restBlockedUntil > now) {
           return `Home Connect blocks requests for another ${Math.ceil((this.restBlockedUntil - now) / 1000)} s`;
         }
-        if (this.errorStreak >= ERROR_STREAK_LIMIT) {
-          return `${this.errorStreak} error answers in a row — requests wait (Home Connect blocks after 10)`;
+        if (this.limitSpent(now)) {
+          return `a request limit is spent (${this.spentLimitWords()}) — reads wait for their place`;
+        }
+        if (!this.errorBudgetLeft(now)) {
+          const { held, window } = this.errorSeries(now);
+          return `${held} error answers in a row — requests wait (Home Connect blocks after ${window?.max ?? held})`;
         }
         return undefined;
       },
@@ -1265,18 +1609,20 @@ class Homeconnect extends utils.Adapter {
     const source = `GET ${path}`;
     // Re-checked after the wait: a 429 that arrived while this request queued
     // for its slot pauses it too.
-    if (!(await this.spaceRequests()) || this.restPaused(path)) {
+    const place = await this.spaceRequests("read", restRead(path));
+    if (!place || this.restPaused(path)) {
+      this.giveBack(place);
       return undefined;
     }
-    let res = await this.sent(getJson(DEFAULT_BASE_URL, path, token, this.acceptLanguage()));
+    let res = await this.sent(place, getJson(DEFAULT_BASE_URL, path, token, this.acceptLanguage()));
     if (res.status === 401) {
       // The retry is a request of its own: it takes a place like every other one.
       const fresh = await this.tokenAfter401(token);
-      if (fresh && (await this.spaceRequests())) {
-        res = await this.sent(getJson(DEFAULT_BASE_URL, path, fresh, this.acceptLanguage()));
+      const again = fresh ? await this.spaceRequests("read", restRead(path)) : undefined;
+      if (fresh && again) {
+        res = await this.sent(again, getJson(DEFAULT_BASE_URL, path, fresh, this.acceptLanguage()));
       }
     }
-    this.countAnswer(res);
     this.record("GET", path, res);
     if (!res.ok) {
       // An expected answer ("no program active", "busy") is appliance state, not
@@ -1349,20 +1695,30 @@ class Homeconnect extends utils.Adapter {
     if (this.dropWhilePaused(source)) {
       return undefined;
     }
-    // Re-checked after the wait: a 429 that arrived while this write queued for
-    // its slot pauses it too.
-    if (!(await this.spaceRequests(true)) || this.dropWhilePaused(source)) {
+    const call = this.writeCall(req);
+    const place = await this.spaceRequests("write", call);
+    if (!place) {
+      // Refused while a spent limit holds it (pumpSlots): its one warn line covers every command it drops (H-14).
+      if (!this.terminating) {
+        this.log.debug(`${source} dropped — the request quota is spent (${this.spentLimitWords()}).`);
+      }
       return undefined;
     }
-    let res = await this.sent(this.sendWrite(req, token));
+    // Re-checked after the wait: a 429 that arrived while this write queued for
+    // its slot pauses it too.
+    if (this.dropWhilePaused(source)) {
+      this.giveBack(place);
+      return undefined;
+    }
+    let res = await this.sent(place, this.sendWrite(req, token));
     if (res.status === 401) {
       // The retry is a request of its own: it takes a place like every other one.
       const fresh = await this.tokenAfter401(token);
-      if (fresh && (await this.spaceRequests(true))) {
-        res = await this.sent(this.sendWrite(req, fresh));
+      const again = fresh ? await this.spaceRequests("write", call) : undefined;
+      if (fresh && again) {
+        res = await this.sent(again, this.sendWrite(req, fresh));
       }
     }
-    this.countAnswer(res);
     this.record(req.method, req.path, res, req.body);
     if (res.ok) {
       this.restLog.recovered(restLogKey(source), `${source} succeeded.`);
@@ -1433,45 +1789,173 @@ class Homeconnect extends utils.Adapter {
   }
 
   /**
-   * Take a place for one request: at least {@link requestGapMs} after the previous one and at most
-   * {@link requestsPerMinute} in any minute. Callers queue up; a user's write goes before every waiting read, so a
+   * A write as the limits see it — with the body {@link sendWrite} sends: a PUT on `…/programs/active` is a program
+   * start, a DELETE there a program stop (5 a minute each, src/lib/api-limits.json).
+   *
+   * @param req the resolved request
+   * @returns the call
+   */
+  private writeCall(req: WriteRequest): LimitedCall {
+    return {
+      host: API_HOST,
+      method: req.method,
+      path: req.path,
+      ...(req.method === "DELETE" ? {} : { body: JSON.stringify({ data: req.body }) }),
+    };
+  }
+
+  /**
+   * Take a place for one request: within each window of each counterpart of src/lib/api-limits.json the call fits, at
+   * least the gap of the shortest window after the previous request. Callers queue up in {@link slotRank} order, so a
    * button does not wait behind the first read of all appliances.
    *
-   * @param write whether the request carries a user action (a write or the connection test)
-   * @returns false when the adapter started shutting down during the wait — the request must not go out then
+   * @param kind what the request is (see {@link SlotKind})
+   * @param call the request as the limits see it
+   * @returns the request's place, or undefined when the adapter started shutting down or — for a command — a window of
+   *   a day holds it: the request must not go out then
    */
-  private spaceRequests(write = false): Promise<boolean> {
-    return new Promise<boolean>(resolve => {
-      const firstRead = write ? this.slotQueue.findIndex(entry => !entry.write) : -1;
-      this.slotQueue.splice(firstRead === -1 ? this.slotQueue.length : firstRead, 0, { write, resolve });
+  private spaceRequests(kind: SlotKind, call: LimitedCall): Promise<RequestPlace | undefined> {
+    if (this.terminating) {
+      return Promise.resolve(undefined);
+    }
+    return new Promise<RequestPlace | undefined>(resolve => {
+      const behind = this.slotQueue.findIndex(entry => slotRank(entry.kind) > slotRank(kind));
+      const at = behind === -1 ? this.slotQueue.length : behind;
+      this.slotQueue.splice(at, 0, { kind, call, resolve });
+      // a wait the queue began for the requests before it says nothing about this one when it may go sooner — a request
+      // of another counterpart, or one that now stands first — nor about a command a spent window holds longer than a
+      // minute: the queue drops that one at once instead of leaving it to the end of its own wait
+      const now = Date.now();
+      const ms = this.budget.waitMs(now, call).ms;
+      const dropNow = kind === "write" && ms !== undefined && ms > LONG_HOLD_AFTER_MS;
+      if (this.wakePump && (dropNow || (ms ?? Infinity) < this.pumpWakeAt - now)) {
+        this.wakePump();
+      }
       void this.pumpSlots();
     });
   }
 
   /**
-   * Stamp a request that just went out: called with the transport call as its argument, so the call has started — and
-   * reached fetch, which every transport calls before its first await — when the stamp is taken, in the same synchronous
-   * step (tooling round 140). The counted time then never lies before the moment the request left, and every declared
-   * window holds without a reserve. Raises the stamp {@link pumpSlots} reserved when it handed out the place: the pump
-   * waits at least one gap after a hand-out, so the last send time is this request's.
+   * Stamp a request that just went out and follow it to its end: called with the transport call as its argument, so
+   * the call has started — and reached fetch, which every transport calls before its first await — when the send stamp
+   * is taken, in the same synchronous step (tooling round 140). The place holds until the call settles; with an answer
+   * (`answeredAt`, taken by the transport as the headers came) it frees a window's length after it, without one a
+   * window's length after this stamp (tooling round 170). Every stamp then lies at or after the network's own, and
+   * every declared window holds without a reserve.
    *
+   * @param place the request's place
    * @param call the transport call that was just started
    * @returns the same call
    */
-  private sent<T>(call: Promise<T>): Promise<T> {
-    this.markSent();
+  private sent<T extends { answeredAt?: number; answeredStatus?: number; status: number }>(
+    place: RequestPlace,
+    call: Promise<T>,
+  ): Promise<T> {
+    this.budget.sent(place, Date.now());
+    void call.then(
+      // the status the headers carried: a body that broke off after them still was Home Connect's answer
+      res => this.settlePlace(place, res.answeredAt, res.answeredStatus ?? res.status),
+      () => this.settlePlace(place, undefined, 0),
+    );
     return call;
   }
 
-  /** Raise the reserved send time to now — {@link sent} for a transport that calls fetch itself (the event stream). */
-  private markSent(): void {
-    this.lastSentAt = Date.now();
-    this.sentAt.splice(-1, 1, this.lastSentAt);
+  /**
+   * The request of a place is over: the place now frees on its own, so the queue looks again. During the stop the
+   * next process gets the place anew, counted from this answer; while the adapter runs it reaches the request file
+   * within {@link HAND_OVER_EVERY_MS}, so a kill or a crash costs the next process at most that much of the day.
+   *
+   * @param place the request's place
+   * @param answeredAt when Home Connect answered, undefined when no answer came
+   * @param status the answer's HTTP status (0 = none)
+   */
+  private settlePlace(place: RequestPlace, answeredAt: number | undefined, status: number): void {
+    this.placeChanged(this.budget.settle(place, answeredAt, status));
   }
 
   /**
-   * Hand out the places in queue order, waiting out the gap and the minute budget between them. A hand-out reserves the
-   * place with its own time; the caller raises it to the moment its request went out ({@link sent}).
+   * A place changed (an answer, an end): the request file follows — at once during the stop, within
+   * {@link HAND_OVER_EVERY_MS} while the adapter runs — and the queue looks again; while it sleeps for another request's
+   * wait only when the answer ended a series of errors: that frees its places at once, every other change frees none
+   * earlier than the queue's own wait.
+   *
+   * @param freed whether the answer ended a series of errors ({@link RequestBudget.answer})
+   */
+  private placeChanged(freed = false): void {
+    if (this.terminating) {
+      this.handOverRequestBudget();
+    } else if (this.dataDir && this.handOverTimer === undefined) {
+      this.handOverTimer = this.setTimeout(() => {
+        this.handOverTimer = undefined;
+        this.handOverRequestBudget();
+      }, HAND_OVER_EVERY_MS);
+    }
+    if (freed) {
+      this.wakePump?.();
+    }
+    void this.pumpSlots();
+  }
+
+  /**
+   * Give back a place whose request did not go out (a rate pause came while it waited).
+   *
+   * @param place the place, if one was handed out
+   */
+  private giveBack(place: RequestPlace | undefined): void {
+    if (place) {
+      this.budget.drop(place);
+      void this.pumpSlots();
+    }
+  }
+
+  /**
+   * The event stream's view of a place: it stamps the connect's send and answer itself ({@link sent} for a transport
+   * that calls fetch on its own). The stream stays open as one of Home Connect's event monitoring channels until it
+   * ends.
+   *
+   * @param place the connect's place
+   * @returns the handle the stream reports to
+   */
+  private streamPlace(place: RequestPlace): StreamPlace {
+    let went = false;
+    return {
+      sent: () => {
+        went = true;
+        this.budget.sent(place, Date.now());
+      },
+      answered: status => {
+        this.placeChanged(this.budget.answer(place, Date.now(), status));
+      },
+      ended: () => {
+        if (!went) {
+          this.giveBack(place);
+          return;
+        }
+        this.budget.close(place);
+        this.placeChanged();
+      },
+    };
+  }
+
+  /**
+   * The places that hold now in the strictest window of `seconds` a REST read counts in — for the report.
+   *
+   * @param now the current time (epoch ms)
+   * @param seconds the window
+   * @returns the number of places
+   */
+  private heldIn(now: number, seconds: number): number {
+    const window = this.budget.strictestWindow(restRead(), seconds);
+    return window ? this.budget.held(now, window.name, window.key) : 0;
+  }
+
+  /**
+   * Hand out the places in queue order, waiting out the gap and every window between them. A place holds while its
+   * request is on its way; when only such places fill a window, nothing can be timed — the queue rests until a request
+   * settles ({@link settlePlace}) and looks again. The first request in queue order whose windows all have room goes:
+   * one held in a window of its own (five program starts a minute) holds back no request of another counterpart. A
+   * request held longer than {@link LONG_HOLD_AFTER_MS} — only a window of a day or of a series of errors does that — is
+   * a spent window: a command is dropped, a read and a sign-in request wait ({@link noteLongHold}).
    */
   private async pumpSlots(): Promise<void> {
     if (this.pumping) {
@@ -1479,52 +1963,243 @@ class Homeconnect extends utils.Adapter {
     }
     this.pumping = true;
     try {
-      while (this.slotQueue.length > 0) {
+      while (this.slotQueue.length > 0 && !this.terminating) {
         const now = Date.now();
-        this.sentAt = this.sentAt.filter(at => now - at < 60_000);
-        const budgetWait = this.sentAt.length >= requestsPerMinute() ? this.sentAt[0] + 60_000 - now : 0;
-        const pause = Math.max(this.lastSentAt + requestGapMs() - now, budgetWait);
-        if (budgetWait > 0 && !this.budgetNoted) {
-          this.budgetNoted = true;
-          this.log.info(
-            `Home Connect allows ${requestsPerMinute()} requests per minute — reading the appliances is spread over the next minutes; the datapoints fill in as they arrive.`,
-          );
+        this.limitSpent(now);
+        // requests of the same kind wait alike: judged once per scan (a start queues hundreds of reads)
+        const judged = new Map<string, ReturnType<RequestBudget["waitMs"]>>();
+        let soonest: number | undefined;
+        let next = -1;
+        for (let k = 0; k < this.slotQueue.length; k++) {
+          const entry = this.slotQueue[k];
+          const sort = this.budget.sortOf(entry.call);
+          const wait = judged.get(sort) ?? this.budget.waitMs(now, entry.call);
+          judged.set(sort, wait);
+          if (wait.ms === 0) {
+            next = k;
+            break;
+          }
+          if (wait.ms !== undefined && wait.ms > LONG_HOLD_AFTER_MS && wait.window) {
+            this.noteLongHold(now, wait.ms, wait.window, entry.kind);
+            if (entry.kind === "write") {
+              // a command that went out hours later would act at a moment nobody chose
+              this.slotQueue.splice(k, 1)[0].resolve(undefined);
+              k--;
+              continue;
+            }
+          } else if (wait.ms !== undefined && wait.ms > 0 && wait.window && !countsReads(wait.window.name)) {
+            this.noteOwnHold(now, wait.ms, wait.window, entry.kind);
+          }
+          if (wait.ms !== undefined) {
+            soonest = Math.min(soonest ?? wait.ms, wait.ms);
+          }
         }
-        if (pause > 0 && !this.terminating) {
-          await this.delay(pause);
+        if (next >= 0) {
+          const [entry] = this.slotQueue.splice(next, 1);
+          entry.resolve(this.budget.take(now, entry.call));
           continue;
         }
-        const next = this.slotQueue.shift();
-        if (this.terminating) {
-          next?.resolve(false);
-          continue;
+        this.noteMinuteBudget(now);
+        if (soonest === undefined) {
+          return;
         }
-        this.lastSentAt = Date.now();
-        this.sentAt.push(this.lastSentAt);
-        next?.resolve(true);
+        await this.sleepPump(soonest);
       }
+      this.refuseWaiting();
     } catch (e) {
       // The wait itself failed (the adapter's timer refused during shutdown): nothing that waits may go out.
       this.log.debug(`request queue stopped: ${errText(e)}`);
-      for (const entry of this.slotQueue.splice(0)) {
-        entry.resolve(false);
-      }
+      this.refuseWaiting();
     } finally {
       this.pumping = false;
     }
   }
 
   /**
-   * Keep count of successive requests that ended in an error — Home Connect blocks after ten.
+   * Say once per run that the minute's budget spreads the reads out.
    *
-   * @param res the answer of a request that went out
+   * @param now the current time (epoch ms)
    */
-  private countAnswer(res: JsonResult): void {
-    if (res.status >= 400) {
-      this.errorStreak++;
-    } else if (res.ok) {
-      this.errorStreak = 0;
+  private noteMinuteBudget(now: number): void {
+    if (this.budgetNoted || this.heldIn(now, MINUTE_SECONDS) < requestsPerMinute()) {
+      return;
     }
+    this.budgetNoted = true;
+    this.log.info(
+      `Home Connect allows ${requestsPerMinute()} requests per minute — reading the appliances is spread over the next minutes; the datapoints fill in as they arrive.`,
+    );
+  }
+
+  /**
+   * The queue's wait for the next place. Unlike `delay` it can end early — a request that comes into the queue is
+   * judged at once ({@link wakePump}), and the stop ends it ({@link refuseWaiting}).
+   *
+   * @param ms the wait
+   * @returns a promise that settles when the wait is over; rejected when the adapter's timer refuses (shutdown)
+   */
+  private sleepPump(ms: number): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      this.pumpWakeAt = Date.now() + ms;
+      const timer = this.setTimeout(() => {
+        this.wakePump = undefined;
+        resolve();
+      }, ms);
+      if (timer === undefined) {
+        reject(new Error("the adapter is shutting down"));
+        return;
+      }
+      this.wakePump = () => {
+        this.wakePump = undefined;
+        this.clearTimeout(timer);
+        resolve();
+      };
+    });
+  }
+
+  /**
+   * Whether a limit of commands and reads is spent: a window holds them from its first long hold until it has a
+   * minute's requests free again, a window of errors until none of its places holds — its series is over, or every
+   * error left the window. A single freed place, taken at once, ends no episode, so a spent window says so once
+   * (decision H-14).
+   *
+   * @param now the current time (epoch ms)
+   * @returns whether a window spent for commands and reads holds
+   */
+  private limitSpent(now: number): boolean {
+    for (const [id, spent] of this.spentWindows) {
+      const { name, key, max } = spent.window;
+      const room = countsErrors(key) ? max : Math.min(requestsPerMinute(), max);
+      if (this.budget.held(now, name, key) <= max - room) {
+        this.spentWindows.delete(id);
+      }
+    }
+    return [...this.spentWindows.values()].some(spent => spent.kind !== "token");
+  }
+
+  /**
+   * The limit of the window that holds commands and reads, in words — for the line of a dropped command.
+   *
+   * @returns "limit: … calls in …"
+   */
+  private spentLimitWords(): string {
+    const spent = [...this.spentWindows.values()].find(s => s.kind !== "token");
+    return spent ? `limit: ${limitWords(spent.window)}` : "limit unknown";
+  }
+
+  /**
+   * A window of a day or of a series of errors holds a request: its next place frees `waitMs` from now. One line names
+   * the limit and the wait — on warn at the first hold of a spent window, on debug for every later one until it has room
+   * again (decision H-14).
+   *
+   * @param now the current time (epoch ms)
+   * @param waitMs until the window's next place frees
+   * @param window the window that holds
+   * @param kind the kind of request it holds
+   */
+  private noteLongHold(now: number, waitMs: number, window: CountedWindow, kind: SlotKind): void {
+    const id = `${window.name}\u0000${window.key}`;
+    const fresh = now >= (this.holdUntil.get(id) ?? 0);
+    this.holdUntil.set(id, now + waitMs);
+    if (kind !== "token") {
+      this.longHoldUntil = now + waitMs;
+    }
+    if (!fresh) {
+      return;
+    }
+    const line =
+      kind === "token"
+        ? `The adapter holds its sign-in requests to Home Connect for ${spokenDuration(Math.ceil(waitMs / 1000))} (limit: ${limitWords(window)}, ${window.name}).`
+        : `The adapter holds its requests to Home Connect for ${spokenDuration(Math.ceil(waitMs / 1000))} (limit: ${limitWords(window)}) — commands in that time are dropped, reads wait for their place.`;
+    if (this.spentWindows.has(id)) {
+      this.log.debug(line);
+      return;
+    }
+    this.spentWindows.set(id, { window, kind });
+    this.log.warn(line);
+  }
+
+  /**
+   * A counterpart of its own (token refresh, program starts and stops) holds a request for up to a minute: one info line
+   * names the limit and the wait at the first hold, none while that hold lasts (decision H-14) — the user's command
+   * goes out when its place frees.
+   *
+   * @param now the current time (epoch ms)
+   * @param waitMs until the window's next place frees
+   * @param window the window that holds
+   * @param kind the kind of request it holds
+   */
+  private noteOwnHold(now: number, waitMs: number, window: CountedWindow, kind: SlotKind): void {
+    const id = `${window.name}\u0000${window.key}`;
+    const fresh = now >= (this.holdUntil.get(id) ?? 0);
+    this.holdUntil.set(id, Math.max(this.holdUntil.get(id) ?? 0, now + waitMs));
+    if (fresh) {
+      this.log.info(
+        `The adapter holds ${HELD_WORDS[kind]} to Home Connect for ${spokenDuration(Math.ceil(waitMs / 1000))} (limit: ${limitWords(window)}, ${window.name}).`,
+      );
+    }
+  }
+
+  /** Answer every request still waiting for its place with "no" — the adapter is shutting down. */
+  private refuseWaiting(): void {
+    for (const entry of this.slotQueue.splice(0)) {
+      entry.resolve(undefined);
+    }
+    this.wakePump?.();
+  }
+
+  /**
+   * Wait out a pause of Home Connect; the stop ends the wait ({@link releasePauseWaits}) — js-controller resolves no
+   * `delay` during a stop, and a token request still waiting would hold `authCtl.settle()` and with it the callback.
+   *
+   * @param ms the pause left
+   * @returns a promise that settles when the pause is over or the adapter stops
+   */
+  private waitOutPause(ms: number): Promise<void> {
+    return new Promise<void>(resolve => {
+      const wait: { timer?: ioBroker.Timeout } = {};
+      const done = (): void => {
+        this.pauseWaits.delete(done);
+        this.clearTimeout(wait.timer);
+        resolve();
+      };
+      wait.timer = this.setTimeout(done, ms);
+      if (wait.timer === undefined) {
+        resolve();
+        return;
+      }
+      this.pauseWaits.add(done);
+    });
+  }
+
+  /** End every wait for a pause of Home Connect — the adapter is shutting down. */
+  private releasePauseWaits(): void {
+    for (const done of [...this.pauseWaits]) {
+      done();
+    }
+  }
+
+  /**
+   * The series of error answers a REST request counts in now — in the window of errors src/lib/api-limits.json declares,
+   * a request still on its way included (it may become one).
+   *
+   * @param now the current time (epoch ms)
+   * @returns the places it holds and the window, while one is declared
+   */
+  private errorSeries(now: number): { held: number; window?: CountedWindow } {
+    const window = this.budget.errorWindow(restRead());
+    return window ? { held: this.budget.held(now, window.name, window.key), window } : { held: 0 };
+  }
+
+  /**
+   * Whether an optional read (a definition) may still go out: the series of error answers stays
+   * {@link ERROR_RESERVE} short of its limit.
+   *
+   * @param now the current time (epoch ms)
+   * @returns whether it may go
+   */
+  private errorBudgetLeft(now: number): boolean {
+    const { held, window } = this.errorSeries(now);
+    return window === undefined || held < window.max - ERROR_RESERVE;
   }
 
   /**
@@ -1626,8 +2301,20 @@ class Homeconnect extends utils.Adapter {
   private onUnload(callback: () => void): void {
     try {
       this.terminating = true;
-      // No request goes out from here on: the minute spent so far goes to the next process.
+      // No request goes out from here on. The adapter's wait never ends during a stop (js-controller resolves no
+      // `delay` then), so the requests waiting for a place hear "no" now and a token request waiting out a pause of
+      // Home Connect stops waiting — either would hold `authCtl.settle()` below, and with it the callback. The day
+      // spent so far goes to the next process — now, in case the host ends this process before the callback; again for
+      // every request that ends after this (`settlePlace`) and once more right before the callback.
+      this.refuseWaiting();
+      this.releasePauseWaits();
+      if (this.handOverTimer !== undefined) {
+        this.clearTimeout(this.handOverTimer);
+        this.handOverTimer = undefined;
+      }
       this.handOverRequestBudget();
+      // A report still being made ends after its current step, and no message starts a new one (round 165).
+      this.diagnostics.stop();
       this.signedIn = false;
       this.streamUp = false;
       const authCtl = this.authCtl;
@@ -1687,7 +2374,11 @@ class Homeconnect extends utils.Adapter {
             }
           }
         })
-        .finally(() => callback());
+        .finally(() => {
+          // a request still on its way counts from now; one that ends later hands over again (`settlePlace`)
+          this.handOverRequestBudget();
+          callback();
+        });
       return;
     } catch {
       callback();

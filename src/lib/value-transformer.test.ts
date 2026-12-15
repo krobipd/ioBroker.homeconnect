@@ -619,6 +619,24 @@ describe("expandBshItem — doors and the derived programRunning", () => {
     expect(locked[1]?.value).toBe(true);
   });
 
+  // An ajar door is not closed: the Home Connect app knows the value and names it "Ajar" (app 12.6.0, key catalogue
+  // BSH.Common.EnumType.DoorState.Ajar), a washer or dryer reports it locally.
+  it("counts an ajar door as open and not locked", () => {
+    const ajar = expandBshItem(
+      { key: "BSH.Common.Status.DoorState", value: "BSH.Common.EnumType.DoorState.Ajar" },
+      true,
+    );
+    expect(ajar.map(s => [s.id, s.value])).toEqual([
+      ["door", true],
+      ["doorLocked", false],
+    ]);
+    const compartment = expandBshItem(
+      { key: "Refrigeration.Common.Status.Door.Freezer", value: "BSH.Common.EnumType.DoorState.Ajar" },
+      false,
+    );
+    expect(compartment[0]?.value).toBe(true);
+  });
+
   it("gives a number the catalogue's detailed role by the unit it shows", () => {
     expect(numberRole("min", false)).toBe("time.span");
     expect(numberRole("s", true)).toBe("level.timer");
@@ -825,7 +843,9 @@ describe("display names and descriptions", () => {
     });
     expect(t.nameSource).toBe("i18n");
     const known = transformOptionDefinition({ key: "BSH.Common.Option.ProgramProgress", type: "Int" });
-    expect(known.common.desc).toMatchObject({ de: "Fortschritt in Prozent." });
+    expect(known.common.desc).toMatchObject({
+      de: "Fortschritt des laufenden Programms in Prozent, wie das Gerät ihn meldet — leer, solange es keinen meldet; manche Geräte melden ihn nur mit eingestellter Dauer.",
+    });
     // Same name with or without a cloud name in the definition — the table entry
     // decides, and it is stamped "i18n" so no later label replaces it.
     const bare = transformOptionDefinition({ key: "LaundryCare.Washer.Option.SpinSpeed", type: "Int" });
@@ -954,6 +974,28 @@ describe("keys the extra-data opt-in delivers", () => {
     expect(t.nameSource).toBe("i18n");
     // The explanation belongs to the adapter either way.
     expect(typeof t.common.desc).toBe("object");
+  });
+
+  // Zone, level, joined zones, frying level and the PowerMove levels arrive as options of the one hob program
+  // (aiohomeconnect PR #203, ekutner/home-connect-hass #547/#553); without an own entry they carried the cloud's name
+  // in whatever language it answered and no explanation at all.
+  it.each([
+    ["Cooking.Hob.Option.ZoneSelector", "Cooking.Hob.EnumType.ZoneSelector.FrontLeft", "Kochzone"],
+    ["Cooking.Hob.Option.PowerLevel", "Cooking.Hob.EnumType.PowerLevel.90", "Leistungsstufe"],
+    ["Cooking.Hob.Option.JoinZone", false, "Zonen verbunden"],
+    ["Cooking.Hob.Option.FryingSensorLevel", "Cooking.Hob.EnumType.FryingSensorLevel.Level03", "Bratsensor-Stufe"],
+    ["Cooking.Hob.Option.PowerMoveModeValueFront", "Cooking.Hob.EnumType.PowerLevel.Off", "PowerMove-Stufe vorne"],
+    ["Cooking.Hob.Option.PowerMoveModeValueMiddle", "Cooking.Hob.EnumType.PowerLevel.50", "PowerMove-Stufe Mitte"],
+    ["Cooking.Hob.Option.PowerMoveModeValueRear", "Cooking.Hob.EnumType.PowerLevel.90", "PowerMove-Stufe hinten"],
+  ])("names the hob option %s itself and explains it", (key, value, de) => {
+    const t = transformItem({ key, value, name: "Cooking zone" });
+    expect(t.common.name).toMatchObject({ de });
+    expect(t.nameSource).toBe("i18n");
+    const desc = t.common.desc as Record<string, string>;
+    for (const lang of ["en", "de", "fr", "it", "nl", "pl", "pt", "ru", "uk", "zh-cn", "es"]) {
+      expect(desc[lang], `desc/${lang}`).toBeTruthy();
+      expect(desc[lang]).not.toMatch(/Desc$/);
+    }
   });
 });
 

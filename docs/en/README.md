@@ -8,8 +8,17 @@ Every value arrives in a form you can use directly: on/off as a boolean, a fixed
 
 - Node.js >= 22
 - js-controller >= 7.2.5
-- Admin >= 8.2.0
-- A free Home Connect developer account, for a Client ID and a Client Secret
+- Admin >= 8.3.5
+- A free Home Connect developer account, for a Client ID and a Client Secret — or, with the app access (beta), the account of your Home Connect app
+
+## Developer access or Home Connect app (beta)
+
+The setting **Access to Home Connect** chooses how the adapter signs in:
+
+- **Home Connect developer access** — the documented way: an application of your own in the free Home Connect Developer Program, with a Client ID and a Client Secret. It is set up once, see the next chapter.
+- **Home Connect app (beta)** — signs in the way the Home Connect app does, with the account you use in the app; no developer account, no Client ID. It uses the public sign-in of the Home Connect app, which Home Connect can change at any time — the developer access stays the documented way.
+
+Both ways read and control the appliances through the same Home Connect API, and the adapter holds the documented request limits in both. Switching from one to the other drops the stored login and needs a new sign-in. The values the app sign-in needs — the app's public client, its return address, the permissions and the forms of the address the sign-in ends on — come from [Home Connect NG](https://github.com/renaudallard/homeassistant_homeconnect) (BSD-2-Clause).
 
 ## Getting your Home Connect credentials
 
@@ -29,6 +38,16 @@ While the link waits, it renews itself every five minutes. If nobody confirms on
 You sign in once. The adapter refreshes its access by itself; a new sign-in is only needed when the access is revoked in your Home Connect account, when Home Connect refuses the application (disabled, deleted, new secret), or when the ioBroker data moved to another system — the stored login cannot be read there, and the log says so.
 
 When Home Connect refuses the sign-in, the panel shows what it answered and what to do; `auth.lastError` keeps the answer (see Troubleshooting).
+
+## Signing in with the Home Connect app (beta)
+
+1. Choose **Home Connect app (beta)** under **Access to Home Connect** and save — the instance restarts with the app access.
+2. In the sign-in panel, press **Open sign-in page**. A new browser tab opens the Home Connect sign-in; sign in with the account of your Home Connect app.
+3. The browser then ends on a Home Connect page that may show a QR code. Ignore it, copy the full address from the browser's address bar, paste it into the field **Address of the page the sign-in ended on** and press **Finish sign-in**.
+
+The panel shows the adapter's answer. A sign-in page stays valid for an hour, and a restart of the adapter forgets it — then open a new one. Pasting the same address twice does not work: Home Connect accepts each code once. After the sign-in the adapter refreshes its access by itself, as with the developer access; **Reset sign-in** forgets the login.
+
+The address you paste reaches no log line and no report. This is a beta: if something does not work, attach the diagnostics report (see below) to your report — it names the access in use.
 
 ## The object tree
 
@@ -55,7 +74,7 @@ At instance level, `info.devicesTotal`, `info.devicesOnline` and `info.devicesAl
 
 Where the data points come from:
 
-- **Status, settings, programs, options and commands** are what the appliance itself reports to Home Connect — the adapter creates exactly those. `options` holds only what you choose for a program; values the appliance reports while a program runs (remaining time, progress, forecasts, process phase) are under `run`.
+- **Status, settings, programs, options and commands** are what the appliance itself reports to Home Connect — the adapter creates exactly those. `options` holds only what you choose for a program; values the appliance reports while a program runs (remaining time, progress, forecasts, process phase) are under `run`. The appliance sends these values itself: while it sends none, the data point stays empty instead of 0 — some appliances send the progress only with a set duration.
 - **Events** are the exception. Home Connect has no way to ask which events an appliance can send — an event only arrives at the moment it happens. So the adapter creates every known event of the appliance type in advance, from its own catalogue: you can build a script on "salt empty" today instead of waiting months for the salt to run out. An appliance may therefore have event data points it never uses; an event the catalogue does not know is added the first time the appliance sends it.
 
 Two properties are worth knowing:
@@ -66,7 +85,8 @@ Two properties are worth knowing:
 ## Operating appliances
 
 - **A setting:** write the value into the data point under `settings`. `"true"`, `1` and `true` all work — the adapter converts to the data point's type before sending.
-- **Start a program:** pick it in `programs.selectedProgram`, set the options you want under `options`, then set `programs.start` to `true`. The adapter sends the selected options with the start; if the appliance refuses that combination, it retries once with the program's defaults.
+- **Start a program:** pick it in `programs.selectedProgram` — it lists only the programs Home Connect lets you select remotely; a program chosen at the appliance outside that list leaves it empty and shows under `programs.activeProgram` once it runs. Set the options you want under `options`, then set `programs.start` to `true`. The adapter sends the selected options with the start; if the appliance refuses that combination, it retries once with the program's defaults — except with a delayed start set, because the defaults would start the program at once.
+- **Delayed start:** set `options.startInRelative` (start in … minutes) or `options.finishInRelative` (finished in … minutes) before the start. Home Connect takes both only with the start: the value stays unconfirmed until `programs.start` sends it along. If the adapter restarts before the program start, a value the appliance reports for it replaces the time you set — then set the time again before the start. While the appliance waits for its start (operation state "Delayed start"), a new time changes the program under way.
 - **Stop a program:** set `programs.stop` to `true`.
 - **A command:** set the button under `commands` to `true`; it falls back to `false` by itself.
 
@@ -90,6 +110,7 @@ What you have to do:
 
 1. Make a backup before the update. Going back to 1.x is not supported — the old tree is removed once it has been handed over, and 1.x cannot read the login 2.0 stores encrypted.
 2. Adjust your scripts and visualizations to the new IDs. The table lists, for the last part of every old ID, the datapoint that replaces it (below the new device folder). Rows marked (decoded) are new datapoints read from the old raw value; rooms, functions, aliases and recordings of the old raw datapoint are not carried to them.
+3. Select and start programs the new way: in 1.x every option stood per program under `programs.selected.options.<program>`, and a program started with a write to `programs.active.BSH_Common_Root_ActiveProgram`. In 2.0 you pick the program in `programs.selectedProgram`, set the options under `options` (a delayed start there too) and start with `programs.start` — see [Operating appliances](#operating-appliances).
 
 | Old ID, last part (1.x)                                                        | New datapoint (2.0)                                                    |
 | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------- |
@@ -440,7 +461,7 @@ The running program, the doors and the totals have their own channels now: `stat
 
 ## Rate limits
 
-Home Connect grants 1000 requests per day per application and account, at most 50 per minute, and blocks for ten minutes after ten failed requests in a row. The adapter is built around that: it uses one persistent event stream instead of polling, remembers program definitions permanently, sends at most 50 requests per minute (so the first start after an update or with a new appliance reads for a few minutes), puts your commands before waiting reads, and pauses on its own after a rate-limit answer — the log names the limit and how long Home Connect blocks. There is nothing to configure — but a second application of your own using the same credentials shares the same budget.
+Home Connect grants 1000 requests to its REST API per day per application and account, at most 50 requests per minute and 10 per second, 5 program starts and 5 program stops per minute, 10 token refreshes per minute and 100 per day, 10 open event streams, and blocks for ten minutes after ten failed requests in a row. The adapter is built around that: it uses one persistent event stream instead of polling, remembers program definitions permanently, and keeps every one of these limits itself — each request counts in every limit it falls under, so a program start counts in the minute, the day and the program starts alike. The first start after an update or with a new appliance therefore reads for a few minutes. A command waits for its place: a sixth program start within a minute goes out when the first one is a minute old, and the log says once which limit holds it and for how long. The day of 1000 requests is kept across a restart, a crash and a power cut too; once it is spent, a command that cannot go out within a minute is dropped rather than sent hours later, reads wait until a request of the last day is a day old, and the log says once for how long. Ten error answers in a row from the REST API — an appliance that is not ready yet, for instance — hold every further request for up to ten minutes, as Home Connect would block it: a command in that time is dropped, reads wait, and the log says it once; an answer without an error ends the series, which also carries across a restart. Signing in counts neither toward the day nor toward that series; the token refresh has limits of its own, which the poll while you confirm a sign-in link does not fall under. Your commands go before waiting reads, and after a rate-limit answer the adapter pauses on its own — the log names the limit and how long Home Connect blocks. There is nothing to configure — but a second application of your own using the same credentials shares the same budget.
 
 ## Troubleshooting
 
@@ -455,6 +476,7 @@ Home Connect grants 1000 requests per day per application and account, at most 5
 | `unauthorized_client: client not authorized for this oauth flow (grant_type)`                | The application uses another OAuth flow — register a new one with Device Flow.                                                                                              |
 | `invalid_client`                                                                             | The Client Secret was rejected — check it.                                                                                                                                  |
 | `access_denied`                                                                              | The account was refused — check it in the Home Connect app (SingleKey ID, accepted terms of use) and that it is the one entered in the developer portal.                    |
+| App access: "no sign-in link is open — request a new one"                                    | The sign-in page is older than an hour, was used already, or the adapter restarted since — open a new sign-in page.                                                         |
 | In China                                                                                     | Home Connect in China (`api.home-connect.cn`) is not supported.                                                                                                             |
 | An appliance stays grey                                                                      | It is switched off or has no network. Its data points stay and keep their last values.                                                                                      |
 | A write does nothing                                                                         | The appliance permits no remote operation right now (`status.remoteControlActive`), or the program option does not belong to the selected program.                          |
@@ -464,7 +486,7 @@ Home Connect grants 1000 requests per day per application and account, at most 5
 
 When an appliance does not do what it should, open the instance settings, tab **Expert**, pick the appliance and download its diagnostics report. It holds what Home Connect answered for this appliance (also a fresh read of its status, settings and programs while it is connected), the events of the live stream, the appliance's datapoints with their values and the adapter's recent log lines. Attach the file to an issue with the form **Report a device** — the card links to it.
 
-The report is made only when you ask for it, stays in memory until the download and writes nothing. Serial numbers, the names you gave your appliances and your sign-in data stand in it as placeholders.
+The report is made only when you ask for it, stays in memory until the download and writes nothing. Serial numbers, the names you gave your appliances and your sign-in data stand in it as placeholders. It names the access in use and, for the app access, the form of the address you pasted — never the address.
 
 ## Support
 

@@ -26,12 +26,12 @@ Control and monitor your Bosch, Siemens, NEFF and Gaggenau home appliances throu
 
 - Node.js >= 22
 - js-controller >= 7.2.5
-- Admin >= 8.2.0
-- A free Home Connect developer account (for a Client ID and Client Secret)
+- Admin >= 8.3.5
+- A free Home Connect developer account (for a Client ID and Client Secret) — or, with the app access (beta), the account of your Home Connect app
 
 ## Configuration
 
-The adapter signs in with an application of your own in the free Home Connect Developer Program, linked to the Home Connect account of your app.
+**Access to Home Connect** chooses how the adapter signs in: **Home Connect developer access** — an application of your own in the free Home Connect Developer Program, linked to the Home Connect account of your app (the steps below) — or **Home Connect app (beta)** (see below).
 
 1. Create a free developer account at [developer.home-connect.com](https://developer.home-connect.com/user/register). As **Default Home Connect Account for Testing** enter the e-mail address of your Home Connect app account — exactly as in the app, in **lower case**. This links the two accounts.
 2. [Register an application](https://developer.home-connect.com/applications/add):
@@ -61,6 +61,16 @@ The panel shows what Home Connect answered and what to do about it; `auth.lastEr
 | `access_denied` | The account was refused | Check that the account works in the Home Connect app (SingleKey ID, accepted terms of use) and that it is the one entered in the developer portal |
 
 After moving to a new ioBroker system the stored login cannot be read — sign in once more. Home Connect in China (`api.home-connect.cn`) is not supported.
+
+### Home Connect app (beta)
+
+With **Home Connect app (beta)** the adapter signs in the way the Home Connect app does, with the account you use in the app — no developer account, no Client ID. It uses the public sign-in of the Home Connect app, which Home Connect can change at any time; the developer access stays the documented way.
+
+1. Choose **Home Connect app (beta)** under **Access to Home Connect** and save.
+2. Press **Open sign-in page** in the panel and sign in with the account of your Home Connect app.
+3. The browser ends on a Home Connect page that may show a QR code — copy the full address from the address bar into **Address of the page the sign-in ended on** and press **Finish sign-in**.
+
+A sign-in page stays valid for an hour, and a restart forgets it. Switching the access needs a new sign-in. The values of the app sign-in (the app's public client, its return address, the permissions and the forms of the address) come from [Home Connect NG](https://github.com/renaudallard/homeassistant_homeconnect) (BSD-2-Clause). This is a beta — please attach the diagnostics report when you report a problem.
 
 ## Updating from 1.x
 
@@ -123,12 +133,37 @@ Every sign-in answer of Home Connect and its remedy: [documentation](docs/en/REA
 
 ## Changelog
 
+### **WORK IN PROGRESS**
+- (copilot) Adapter requires node.js >= 22.19.0 now
+- (krobipd) Fixed: switching off sends the off value Home Connect names for the appliance type — an oven is switched off with Standby
+- (krobipd) Fixed: a program chosen at the appliance no longer rewrites the program list of the appliance
+- (krobipd) Fixed: the program selection lists only the programs Home Connect offers for remote selection; a program chosen at the appliance outside that offer leaves the selection empty and shows under the active program
+- (krobipd) Fixed: a setting is writable only once Home Connect has described it as writable; until then it is read-only
+- (krobipd) Changed: progress and remaining time explain that they stay empty while the appliance reports none
+- (krobipd) Fixed: a delayed start (start in / finished in) is sent with the program start
+- (krobipd) Fixed: a refused start with a delayed start set is no longer retried without the options, which would start the program at once
+- (krobipd) Fixed: live updates start right after the appliance list, so no event is lost while the appliances are read
+- (krobipd) Fixed: an appliance that connects, disconnects or is removed while the appliances are being read is read and shown by that newer state
+- (krobipd) Fixed: a request now holds its place in the Home Connect quota until a minute after its answer, so the 51st request of a minute no longer draws a 429
+- (krobipd) Fixed: the 1000 requests Home Connect allows per day are now kept, across a restart, a crash and a power cut too; once spent, commands are dropped instead of sent hours later and reads wait
+- (krobipd) Fixed: program starts and stops stay within the 5 per minute Home Connect allows each, and token refreshes within 10 per minute and 100 per day; the log says once which limit holds a request and for how long
+- (krobipd) Fixed: ten error answers in a row hold further requests for up to ten minutes, as Home Connect itself would block them — across a restart too; an answer without an error ends the series
+- (krobipd) Fixed: a sign-in that cannot reach Home Connect no longer tells you to check the Client ID
+- (krobipd) Fixed: a value that ends in a number takes the adapter's own label only within its own family — a hob power level of 9.0 no longer shows "Wash & dry 90'"
+- (krobipd) Fixed: the program statistics of an oven no longer name a dish another oven series numbers the same way — the adapter learns those programs from the finished run
+- (krobipd) Improved: a hob's cooking zone, power level, joined zones, frying sensor level and PowerMove levels get their own names, explanations and value labels in every language
+- (krobipd) Fixed: an ajar door counts as open, no longer as closed
+- (krobipd) Fixed: the diagnostics report blanks the sign-in link and its code, and names Home Connect's last refusal of the sign-in
+- (krobipd) Changed: the login is kept as an encrypted file in the instance's data folder; the datapoint auth.session is removed, an existing login moves along
+- (krobipd) New: app access (beta) — sign in with the account of your Home Connect app instead of a developer account, chosen in the settings
+- (krobipd) Changed: the adapter requires Admin 8.3.5 or newer now
+
 <!--
-    Placeholder for the next version (at the beginning of the line):
+    Placeholder for the next version (at the beginning of the line): 
     ### **WORK IN PROGRESS**
 -->
 
-### **WORK IN PROGRESS**
+### 2.0.0-alpha.0 (2026-10-21)
 
 - (krobipd) Changed: complete rewrite with a new object tree and new datapoint IDs — breaking for existing scripts and visualizations
 - (krobipd) Changed: readable values with units and labels in the user's language
@@ -159,17 +194,6 @@ Every sign-in answer of Home Connect and its remedy: [documentation](docs/en/REA
 ### 1.5.1 (2025-09-20)
 
 - (Lucky-ESA) Fixed: Name of the objects are deleted
-
-### 1.5.0 (2025-09-02)
-
-- (Lucky-ESA) Clean up state roles and code
-- (Lucky-ESA) Added rate limiting
-- (Lucky-ESA) Dependencies updated
-- (Lucky-ESA) Added language selection
-- (Lucky-ESA) Migrated to ESLint 9
-- (Lucky-ESA) Adapter requires js-controller >= 6.0.11 now
-- (Lucky-ESA) Adapter requires admin >= 7.6.17 now
-- (mcm1957) Adapter requires node.js >= 20 now
 
 [Older changelogs can be found there](CHANGELOG_OLD.md)
 
