@@ -24,6 +24,7 @@ __export(native_key_migration_exports, {
   migrateNativeKeys: () => migrateNativeKeys
 });
 module.exports = __toCommonJS(native_key_migration_exports);
+var import_known_objects = require("./known-objects");
 const KEPT_COMMON_KEYS = [
   "title",
   "schedule",
@@ -86,7 +87,7 @@ function buildNativeKeyPatch(native, migrations) {
       continue;
     }
     const coerced = m.coerce(native[m.key]);
-    if (isStorable(coerced) && !Object.is(coerced, native[m.key])) {
+    if (isStorable(coerced) && !(0, import_known_objects.coveredBy)({ native: { [m.key]: coerced } }, { native })) {
       patch[m.key] = coerced;
     }
   }

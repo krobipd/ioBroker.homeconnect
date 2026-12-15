@@ -87,6 +87,10 @@ const NOT_READY_RETRY_MS = [3e4, 6e4, 12e4];
 const SELECTED_PROGRAM_KEY = "BSH.Common.Root.SelectedProgram";
 const OPERATION_STATE_KEY = "BSH.Common.Status.OperationState";
 const PROGRAM_UNDER_WAY = /* @__PURE__ */ new Set(["delayedstart", "run", "pause", "finished"]);
+const START_VALUE_KEYS = /* @__PURE__ */ new Set([
+  "BSH.Common.Option.StartInRelative",
+  "BSH.Common.Option.FinishInRelative"
+]);
 function valueProbe(type) {
   return type === "number" ? 0 : type === "boolean" ? false : type === "string" ? "" : void 0;
 }
@@ -223,6 +227,16 @@ class ApplianceSync {
    * next reconnect or the re-read after an event-stream outage (at most one per hour).
    */
   resyncPending = /* @__PURE__ */ new Set();
+  /**
+   * The appliances a running pass has listed and not reached yet (haId → how many passes wait for it), and what
+   * their own connection events said since. The list tells whether an appliance was connected when the list was
+   * read; an event after it is newer. Since the stream opens right after the list (krobi 2026-11-05 18:50, "Strom
+   * zuerst"), such an event can come before the pass reaches its appliance — the pass then goes by the event: one
+   * read instead of a second one alongside, no "offline" from the list after a CONNECTED, no read of an appliance
+   * that went away, and no tree built again for one that was removed.
+   */
+  listedNotReached = /* @__PURE__ */ new Map();
+  connectionSinceList = /* @__PURE__ */ new Map();
   /** device id → epoch-ms the running (or last) data pass started. */
   passStartedAt = /* @__PURE__ */ new Map();
   /**
@@ -234,6 +248,8 @@ class ApplianceSync {
   reachableByDeviceId = /* @__PURE__ */ new Map();
   /** device id → its appliance type ("WasherDryer", …) — drives the catalog (events, door form, programs). */
   typeByDeviceId = /* @__PURE__ */ new Map();
+  /** The off value each appliance last reported for its power (Off, Standby …) — a switch-off of the microwave sends it (H-02). */
+  reportedPowerOff = /* @__PURE__ */ new Map();
   /** device id → the appliance's display name (from the app) — for readable log lines. */
   nameByDeviceId = /* @__PURE__ */ new Map();
   /**
@@ -300,6 +316,13 @@ class ApplianceSync {
   statisticsFolders = /* @__PURE__ */ new Set();
   /** Appliances whose last operation state says no program is under way (decision 48). */
   atRest = /* @__PURE__ */ new Set();
+  /** Each appliance's operation state as last noted (short value, lower case) — a start value goes by it. */
+  operationStateByDeviceId = /* @__PURE__ */ new Map();
+  /**
+   * The start values a user set before the start, per appliance and option id: sent with the start, and no value of
+   * the appliance replaces them until a start is taken or another program is selected.
+   */
+  startWishes = /* @__PURE__ */ new Map();
   /** Appliances whose `history` folder was written in this run. */
   historyFolders = /* @__PURE__ */ new Set();
   /** Appliances whose setting cache has unsaved entries — persisted once per sync, not per setting. */
@@ -693,6 +716,7 @@ class ApplianceSync {
    * @returns whether the appliance is at rest now
    */
   noteOperationState(deviceId, value) {
+    this.operationStateByDeviceId.set(deviceId, (0, import_value_transformer.shortEnum)(value).toLowerCase());
     if (PROGRAM_UNDER_WAY.has((0, import_value_transformer.shortEnum)(value).toLowerCase())) {
       this.atRest.delete(deviceId);
       return false;
@@ -1600,6 +1624,18 @@ class ApplianceSync {
         return;
       }
       const deviceId = this.deviceIdByHaId.get(haId);
+      if (this.listedNotReached.has(haId)) {
+        const word = event.event === "CONNECTED" || event.event === "PAIRED" ? "connected" : event.event === "DISCONNECTED" ? "disconnected" : event.event === "DEPAIRED" ? "removed" : void 0;
+        if (word) {
+          this.connectionSinceList.set(haId, word);
+          if (word !== "removed") {
+            if (deviceId) {
+              this.cancelNotReadyRetry(deviceId);
+            }
+            return;
+          }
+        }
+      }
       if (event.event === "CONNECTED" || event.event === "PAIRED") {
         if (deviceId) {
           this.cancelNotReadyRetry(deviceId);
@@ -1658,8 +1694,14 @@ class ApplianceSync {
       this.port.log.warn(`appliance sync task failed: ${(0, import_err_text.errText)(e)}`);
     }
   }
-  /** Fetch the paired appliances and build/update their object tree. */
-  async syncAppliances() {
+  /**
+   * Fetch the paired appliances and build/update their object tree.
+   *
+   * @param onList called once the appliance list has arrived, before any appliance is read — the start opens the event
+   *   stream there, so nothing an appliance reports during the first read is lost (krobi 2026-11-05 18:50, "Strom zuerst")
+   * @returns whether the appliance list arrived
+   */
+  async syncAppliances(onList) {
     const data = await this.port.apiGet("/api/homeappliances");
     if (!(0, import_pure_helpers.isRecord)(data) || !Array.isArray(data.homeappliances)) {
       this.port.log.debug("appliance list not available \u2014 keeping the current tree.");
@@ -1672,17 +1714,23 @@ class ApplianceSync {
     this.setupAnnounced = true;
     const seen = /* @__PURE__ */ new Set();
     this.rollupBatched = true;
+    const waiting = this.markListed(list);
     try {
+      onList == null ? void 0 : onList();
       for (const raw of list) {
         if (this.stopped) {
           break;
         }
         if ((0, import_pure_helpers.isRecord)(raw)) {
+          const since = typeof raw.haId === "string" ? this.reachListed(raw.haId, waiting) : void 0;
+          if (since === "removed") {
+            continue;
+          }
           if (typeof raw.haId === "string") {
             seen.add(raw.haId);
           }
           try {
-            await this.syncAppliance(raw);
+            await this.syncAppliance(since === void 0 ? raw : { ...raw, connected: since === "connected" });
           } catch (e) {
             if (this.stopped) {
               break;
@@ -1694,6 +1742,9 @@ class ApplianceSync {
       }
     } finally {
       this.rollupBatched = false;
+      for (const haId of waiting) {
+        this.releaseListed(haId);
+      }
     }
     if (this.stopped) {
       return false;
@@ -1717,6 +1768,52 @@ class ApplianceSync {
       }
     }
     return true;
+  }
+  /**
+   * Note every appliance of a fresh list as waiting for this pass (see {@link listedNotReached}).
+   *
+   * @param list the appliance list as it arrived
+   * @returns the haIds this pass has still to reach
+   */
+  markListed(list) {
+    var _a;
+    const waiting = /* @__PURE__ */ new Set();
+    for (const raw of list) {
+      if ((0, import_pure_helpers.isRecord)(raw) && typeof raw.haId === "string" && !waiting.has(raw.haId)) {
+        waiting.add(raw.haId);
+        this.listedNotReached.set(raw.haId, ((_a = this.listedNotReached.get(raw.haId)) != null ? _a : 0) + 1);
+      }
+    }
+    return waiting;
+  }
+  /**
+   * The pass reaches an appliance of its list: what the appliance's own events said since the list, if anything.
+   *
+   * @param haId the appliance
+   * @param waiting the haIds this pass has still to reach
+   * @returns the newest word of its connection events, or undefined when the list is still the newest
+   */
+  reachListed(haId, waiting) {
+    const since = this.connectionSinceList.get(haId);
+    if (waiting.delete(haId)) {
+      this.releaseListed(haId);
+    }
+    return since;
+  }
+  /**
+   * One pass no longer waits for an appliance; the last one to let go forgets what its events said.
+   *
+   * @param haId the appliance
+   */
+  releaseListed(haId) {
+    var _a;
+    const left = ((_a = this.listedNotReached.get(haId)) != null ? _a : 1) - 1;
+    if (left > 0) {
+      this.listedNotReached.set(haId, left);
+    } else {
+      this.listedNotReached.delete(haId);
+      this.connectionSinceList.delete(haId);
+    }
   }
   /**
    * Fetch a single appliance (used for a CONNECTED event whose haId we don't know yet).
@@ -2033,6 +2130,9 @@ class ApplianceSync {
     this.optionKeys.delete(deviceId);
     this.reachableByDeviceId.delete(deviceId);
     this.typeByDeviceId.delete(deviceId);
+    this.reportedPowerOff.delete(deviceId);
+    this.operationStateByDeviceId.delete(deviceId);
+    this.startWishes.delete(deviceId);
     this.nameByDeviceId.delete(deviceId);
     this.programDefs.delete(deviceId);
     this.unsupportedPrograms.delete(haId);
@@ -2323,7 +2423,7 @@ class ApplianceSync {
    *   object shape is owned by the option *definition*, not the value item)
    */
   async applyBshItem(deviceId, raw, source) {
-    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n;
     if (this.stopped || typeof raw.key !== "string") {
       return;
     }
@@ -2338,6 +2438,9 @@ class ApplianceSync {
     if (raw.key === ACTIVE_PROGRAM_KEY && typeof value === "string" && !staleRead) {
       this.noteRunningProgram(deviceId, value);
     }
+    if (raw.key === import_switch_values.POWER_STATE_KEY && typeof value === "string" && !staleRead && (0, import_switch_values.switchState)(value) === false) {
+      this.reportedPowerOff.set(deviceId, value);
+    }
     const { channel: itemChannel, id: itemId } = (0, import_value_transformer.statePathForKey)(raw.key);
     const programRoot = raw.key === SELECTED_PROGRAM_KEY || raw.key === ACTIVE_PROGRAM_KEY;
     let constraints = (0, import_value_transformer.parseConstraints)(raw.constraints);
@@ -2347,39 +2450,50 @@ class ApplianceSync {
         constraints = { ...constraints, allowedvalues: kept };
       }
     }
-    if (raw.key === ACTIVE_PROGRAM_KEY && !(constraints == null ? void 0 : constraints.allowedvalues)) {
-      const offered = (_e = this.knownStates.get(`${deviceId}.programs.selectedProgram`)) == null ? void 0 : _e.bshValues;
+    if (itemChannel === "settings" && (constraints == null ? void 0 : constraints.access) === void 0 && !((_e = this.settingDefs.get(deviceId)) == null ? void 0 : _e[raw.key])) {
+      constraints = { ...constraints, access: "read" };
+    }
+    if (programRoot && !(constraints == null ? void 0 : constraints.allowedvalues)) {
+      const offered = (_f = this.knownStates.get(`${deviceId}.programs.selectedProgram`)) == null ? void 0 : _f.bshValues;
       if (offered && offered.length > 0) {
         constraints = { ...constraints, allowedvalues: offered };
       }
     }
+    const selection = raw.key === SELECTED_PROGRAM_KEY;
+    const notOffered = selection && typeof value === "string" && value.length > 0 && !((_g = constraints == null ? void 0 : constraints.allowedvalues) != null ? _g : []).includes(value);
     const states = (0, import_value_transformer.expandBshItem)(
       {
         key: raw.key,
         name: typeof raw.name === "string" ? raw.name : void 0,
-        value,
+        value: notOffered ? void 0 : value,
         unit: typeof raw.unit === "string" ? raw.unit : void 0,
         constraints,
         lang: this.port.language,
-        seen: programRoot ? this.seenPrograms(deviceId) : (_f = this.knownStates.get(`${deviceId}.${itemChannel}.${itemId}`)) == null ? void 0 : _f.seenValues
+        seen: selection ? void 0 : programRoot ? this.seenPrograms(deviceId) : (_h = this.knownStates.get(`${deviceId}.${itemChannel}.${itemId}`)) == null ? void 0 : _h.seenValues
       },
       lockableDoor
     );
     for (const t of states) {
+      if (notOffered) {
+        t.value = null;
+      }
       if (staleRead) {
         t.value = void 0;
       }
       if (!(0, import_value_transformer.sharesShortValue)(raw.key) && typeof value === "string" && t.value === (0, import_value_transformer.shortEnum)(value) && value.includes(".")) {
         const known = this.knownStates.get(`${deviceId}.${t.channel}.${t.id}`);
         const candidates = [
-          ...(_j = (_i = (_g = known == null ? void 0 : known.bshValues) != null ? _g : t.bshValues) != null ? _i : raw.key === ACTIVE_PROGRAM_KEY ? (_h = this.knownStates.get(`${deviceId}.programs.selectedProgram`)) == null ? void 0 : _h.bshValues : void 0) != null ? _j : [],
-          ...programRoot ? this.seenPrograms(deviceId) : (_k = known == null ? void 0 : known.seenValues) != null ? _k : []
+          ...(_l = (_k = (_i = known == null ? void 0 : known.bshValues) != null ? _i : t.bshValues) != null ? _k : raw.key === ACTIVE_PROGRAM_KEY ? (_j = this.knownStates.get(`${deviceId}.programs.selectedProgram`)) == null ? void 0 : _j.bshValues : void 0) != null ? _l : [],
+          ...raw.key === ACTIVE_PROGRAM_KEY ? this.seenPrograms(deviceId) : selection ? [] : (_m = known == null ? void 0 : known.seenValues) != null ? _m : []
         ];
         if (candidates.length > 0) {
           t.value = (0, import_value_transformer.shortEnumIn)(value, [.../* @__PURE__ */ new Set([...candidates, value])]);
         }
       }
       const valueless = value === void 0 || value === null;
+      if (START_VALUE_KEYS.has(raw.key) && ((_n = this.startWishes.get(deviceId)) == null ? void 0 : _n.has(t.id))) {
+        t.value = void 0;
+      }
       if (RUN_VALUE_KEYS.has(raw.key) && this.atRest.has(deviceId)) {
         t.value = void 0;
       }
@@ -2392,6 +2506,7 @@ class ApplianceSync {
       if (value.length === 0) {
         this.optionKeys.delete(deviceId);
         this.armedProgramByDeviceId.delete(deviceId);
+        this.startWishes.delete(deviceId);
       } else {
         const haId = this.haIdByDeviceId.get(deviceId);
         if (haId) {
@@ -3079,9 +3194,9 @@ class ApplianceSync {
     }
   }
   /**
-   * The programs an appliance ran that its selection list did not name — kept by
-   * the selected AND the running program, and handed to both, so the two
-   * datapoints show one list.
+   * The programs an appliance ran that its selection list did not name — the
+   * running program's list carries them (decision 31). The selection no longer
+   * records any; a record an older version kept on it still counts here.
    *
    * @param deviceId the id-safe device path segment
    * @returns the full program keys, in the order they were first seen
@@ -3431,6 +3546,9 @@ class ApplianceSync {
     if (this.armedProgramByDeviceId.get(deviceId) === programKey && ((_c = (_b = (_a = this.programDefs.get(deviceId)) == null ? void 0 : _a[programKey]) == null ? void 0 : _b.v) != null ? _c : 0) >= PROGRAM_DEF_GENERATION) {
       return;
     }
+    if (this.armedProgramByDeviceId.get(deviceId) !== programKey) {
+      this.startWishes.delete(deviceId);
+    }
     let cached = this.programDefs.get(deviceId);
     if (((_e = (_d = cached == null ? void 0 : cached[programKey]) == null ? void 0 : _d.v) != null ? _e : 0) < PROGRAM_DEF_GENERATION) {
       await this.syncProgramDefs(deviceId, haId, [programKey]);
@@ -3635,7 +3753,7 @@ class ApplianceSync {
    * @param value the written value
    */
   async handleWrite(id, value) {
-    var _a, _b;
+    var _a, _b, _c;
     try {
       const rel = this.relId(id);
       const parts = rel.split(".");
@@ -3661,6 +3779,13 @@ class ApplianceSync {
       }
       value = typed;
       const optionKey = channel === "options" ? this.optionKeyFor(deviceId, stateId, meta == null ? void 0 : meta.bshKey) : void 0;
+      const startValue = channel === "options" && START_VALUE_KEYS.has((_c = optionKey != null ? optionKey : meta == null ? void 0 : meta.bshKey) != null ? _c : "");
+      const delayed = this.operationStateByDeviceId.get(deviceId) === "delayedstart";
+      if (startValue && !delayed) {
+        this.rememberStartWish(deviceId, stateId, value);
+        this.port.log.debug(`${rel} = ${JSON.stringify(value)} is kept and sent with the next program start.`);
+        return;
+      }
       const ctx = {
         haId,
         channel,
@@ -3668,7 +3793,10 @@ class ApplianceSync {
         bshKey: optionKey != null ? optionKey : meta == null ? void 0 : meta.bshKey,
         bshValues: channel === "options" ? familyOf(meta == null ? void 0 : meta.bshValues, optionKey) : meta == null ? void 0 : meta.bshValues,
         collapseEnum: channel === "options",
-        value
+        value,
+        applianceType: this.typeByDeviceId.get(deviceId),
+        reportedOff: this.reportedPowerOff.get(deviceId),
+        toActiveProgram: startValue && delayed
       };
       if (channel === "programs" && stateId === "start") {
         ctx.selectedProgramKey = await this.resolveSelectedProgramKey(deviceId);
@@ -3802,10 +3930,39 @@ class ApplianceSync {
       await this.activateProgramOptions(deviceId, haId, req.body.key);
       return;
     }
-    if (channel === "programs" && stateId === "start" && res.status === 409 && ((_b = req.body) == null ? void 0 : _b.options)) {
-      this.port.log.info("Program did not start with the selected options \u2014 retrying with defaults.");
-      await this.port.apiWrite({ method: "PUT", path: req.path, body: { key: req.body.key } });
+    if (channel === "programs" && stateId === "start" && res.ok) {
+      this.startWishes.delete(deviceId);
+      return;
     }
+    if (channel === "programs" && stateId === "start" && res.status === 409 && ((_b = req.body) == null ? void 0 : _b.options)) {
+      const delay = req.body.options.find(
+        (o) => START_VALUE_KEYS.has(o.key) && typeof o.value === "number" && o.value > 0
+      );
+      if (delay) {
+        this.port.log.info(
+          "Program did not start with the selected options \u2014 not retried without them, because a delayed start is set. Check the options and start again."
+        );
+        return;
+      }
+      this.port.log.info("Program did not start with the selected options \u2014 retrying with defaults.");
+      const retry = await this.port.apiWrite({ method: "PUT", path: req.path, body: { key: req.body.key } });
+      if (retry == null ? void 0 : retry.ok) {
+        this.startWishes.delete(deviceId);
+      }
+    }
+  }
+  /**
+   * Keep a start value the user set before the start (see {@link START_VALUE_KEYS}).
+   *
+   * @param deviceId the id-safe device path segment
+   * @param stateId the option's id
+   * @param value the written value, in the datapoint's own form
+   */
+  rememberStartWish(deviceId, stateId, value) {
+    var _a;
+    const wishes = (_a = this.startWishes.get(deviceId)) != null ? _a : /* @__PURE__ */ new Map();
+    wishes.set(stateId, value);
+    this.startWishes.set(deviceId, wishes);
   }
   /**
    * Collect the selected program's option values, resolved back to their BSH
@@ -3815,6 +3972,7 @@ class ApplianceSync {
    * @returns the option key/value pairs for the start body
    */
   async collectSelectedOptions(deviceId) {
+    var _a, _b;
     const result = [];
     const ids = this.optionKeys.get(deviceId);
     if (!ids) {
@@ -3827,12 +3985,13 @@ class ApplianceSync {
       if (!key) {
         continue;
       }
-      const st = await this.port.getState(relId);
-      if (!st || st.val === null || st.val === void 0) {
+      const wish = (_a = this.startWishes.get(deviceId)) == null ? void 0 : _a.get(id);
+      const val = wish != null ? wish : (_b = await this.port.getState(relId)) == null ? void 0 : _b.val;
+      if (val === null || val === void 0) {
         continue;
       }
       const values = familyOf(meta == null ? void 0 : meta.bshValues, key);
-      const value = (0, import_command_dispatch.resolveValue)(st.val, values, true, key);
+      const value = (0, import_command_dispatch.resolveValue)(val, values, true, key);
       if (value !== void 0 && value !== null) {
         result.push({ key, value });
       }

@@ -31,7 +31,8 @@ function resolveWrite(ctx) {
   const base = `/api/homeappliances/${encodeURIComponent(ctx.haId)}`;
   const key = ctx.bshKey === void 0 ? void 0 : encodeURIComponent(ctx.bshKey);
   if (ctx.channel === "settings" && ctx.bshKey) {
-    const value = resolveValue(ctx.value, ctx.bshValues, ctx.collapseEnum, ctx.bshKey);
+    const offFirst = (0, import_switch_values.powerOffTail)(ctx.bshKey, ctx.applianceType, ctx.reportedOff);
+    const value = resolveValue(ctx.value, ctx.bshValues, ctx.collapseEnum, ctx.bshKey, offFirst);
     if (value === void 0) {
       return null;
     }
@@ -45,7 +46,8 @@ function resolveWrite(ctx) {
     if (value === void 0) {
       return null;
     }
-    return { method: "PUT", path: `${base}/programs/selected/options/${key}`, body: { key: ctx.bshKey, value } };
+    const program = ctx.toActiveProgram === true ? "active" : "selected";
+    return { method: "PUT", path: `${base}/programs/${program}/options/${key}`, body: { key: ctx.bshKey, value } };
   }
   if (ctx.channel === "programs") {
     if (ctx.id === "selectedProgram" && ctx.bshKey) {
@@ -68,9 +70,9 @@ function resolveWrite(ctx) {
   }
   return null;
 }
-function resolveValue(value, bshValues, collapse = false, key) {
+function resolveValue(value, bshValues, collapse = false, key, offFirst) {
   if (typeof value === "boolean" && bshValues && bshValues.length > 0) {
-    return (0, import_switch_values.switchValue)(value, bshValues);
+    return (0, import_switch_values.switchValue)(value, bshValues, offFirst);
   }
   if (bshValues && bshValues.length > 0) {
     return resolveEnum(value, bshValues, collapse);

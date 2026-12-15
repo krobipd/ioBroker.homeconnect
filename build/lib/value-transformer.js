@@ -133,6 +133,9 @@ function itemLabel(key, apiName, id) {
   return { name: (0, import_pure_helpers.humanizeId)(id), nameSource: "derived", desc };
 }
 const DOOR_STATE_KEY = "BSH.Common.Status.DoorState";
+function doorIsOpen(short) {
+  return short === "open" || short === "ajar";
+}
 const OPERATION_STATE_KEY = "BSH.Common.Status.OperationState";
 function isDoorStatusKey(key) {
   return key === DOOR_STATE_KEY || key.includes(".Status.Door.");
@@ -173,7 +176,7 @@ function expandBshItem(item, lockableDoor) {
           id: "door",
           common: { ...booleanCommon((0, import_i18n.tName)("doorOpen"), "sensor.door", false), desc: (0, import_i18n.tName)("doorOpenDesc") },
           nameSource: "i18n",
-          value: short === void 0 ? void 0 : short === "open"
+          value: short === void 0 ? void 0 : doorIsOpen(short)
         }
       ];
       if (lockableDoor) {
@@ -198,7 +201,7 @@ function expandBshItem(item, lockableDoor) {
           desc: (0, import_i18n.tName)("doorCompartmentOpenDesc")
         },
         nameSource: "i18n",
-        value: short === void 0 ? void 0 : short === "open"
+        value: short === void 0 ? void 0 : doorIsOpen(short)
       }
     ];
   }

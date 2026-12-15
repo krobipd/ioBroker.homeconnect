@@ -18,8 +18,10 @@ var __copyProps = (to, from, except, desc) => {
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 var switch_values_exports = {};
 __export(switch_values_exports, {
+  POWER_STATE_KEY: () => POWER_STATE_KEY,
   isSwitchKey: () => isSwitchKey,
   isSwitchValueSet: () => isSwitchValueSet,
+  powerOffTail: () => powerOffTail,
   switchRole: () => switchRole,
   switchState: () => switchState,
   switchValue: () => switchValue
@@ -27,6 +29,16 @@ __export(switch_values_exports, {
 module.exports = __toCommonJS(switch_values_exports);
 var import_enum_catalog = require("./enum-catalog");
 const OFF_TAILS = ["off", "standby", "mainsoff"];
+const POWER_STATE_KEY = "BSH.Common.Setting.PowerState";
+const STANDBY_TYPES = /* @__PURE__ */ new Set([
+  "Oven",
+  "AirConditioner",
+  "WarmingDrawer",
+  "CoffeeMaker",
+  "CleaningRobot",
+  "CookProcessor"
+]);
+const BOTH_OFF_VALUES_TYPE = "Microwave";
 const NO_VALUE_TAILS = ["undefined"];
 function tail(value) {
   var _a;
@@ -53,8 +65,18 @@ function switchState(value) {
   }
   return OFF_TAILS.includes(t) ? false : void 0;
 }
-function switchValue(on, bshValues) {
-  const wanted = on ? ["on"] : OFF_TAILS;
+function powerOffTail(key, type, reported) {
+  if (key !== POWER_STATE_KEY || type === void 0) {
+    return void 0;
+  }
+  if (STANDBY_TYPES.has(type)) {
+    return "standby";
+  }
+  const reportedStandby = reported !== void 0 && tail(reported) === "standby";
+  return type === BOTH_OFF_VALUES_TYPE && reportedStandby ? "standby" : void 0;
+}
+function switchValue(on, bshValues, offFirst) {
+  const wanted = on ? ["on"] : offFirst === void 0 ? OFF_TAILS : [offFirst, ...OFF_TAILS];
   for (const w of wanted) {
     const hit = bshValues.find((v) => tail(v) === w);
     if (hit) {
@@ -63,7 +85,6 @@ function switchValue(on, bshValues) {
   }
   return void 0;
 }
-const POWER_STATE_KEY = "BSH.Common.Setting.PowerState";
 function switchRole(key, writable) {
   if (!writable) {
     return "indicator";
@@ -72,8 +93,10 @@ function switchRole(key, writable) {
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
+  POWER_STATE_KEY,
   isSwitchKey,
   isSwitchValueSet,
+  powerOffTail,
   switchRole,
   switchState,
   switchValue

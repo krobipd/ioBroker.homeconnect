@@ -26,7 +26,8 @@ __export(http_exports, {
   putJson: () => putJson,
   rateLimitText: () => rateLimitText,
   readBodyCapped: () => readBodyCapped,
-  retryAfterMs: () => retryAfterMs
+  retryAfterMs: () => retryAfterMs,
+  spokenDuration: () => spokenDuration
 });
 module.exports = __toCommonJS(http_exports);
 var import_err_text = require("./err-text");
@@ -48,21 +49,30 @@ async function postForm(baseUrl, path, form, timeoutMs = REQUEST_TIMEOUT_MS) {
   } catch (e) {
     return { status: 0, ok: false, body: { error: "network_error", error_description: (0, import_err_text.errText)(e) } };
   }
+  const answeredAt = Date.now();
   let parsed;
   try {
     parsed = await parseJsonBody(res);
   } catch (e) {
-    return { status: 0, ok: false, body: { error: "network_error", error_description: (0, import_err_text.errText)(e) } };
+    return {
+      status: 0,
+      ok: false,
+      body: { error: "network_error", error_description: (0, import_err_text.errText)(e) },
+      answeredAt,
+      answeredStatus: res.status
+    };
   }
   if (parsed.tooLarge) {
-    return { status: 0, ok: false, body: { error: "response_too_large" } };
+    return { status: 0, ok: false, body: { error: "response_too_large" }, answeredAt, answeredStatus: res.status };
   }
   const retryAfter = res.status === 429 ? retryAfterMs(res.headers.get("retry-after")) : void 0;
   return {
     status: res.status,
     ok: res.ok,
     body: parsed.json,
-    ...retryAfter === void 0 ? {} : { retryAfterMs: retryAfter }
+    ...retryAfter === void 0 ? {} : { retryAfterMs: retryAfter },
+    answeredAt,
+    answeredStatus: res.status
   };
 }
 function getJson(baseUrl, path, accessToken, acceptLanguage, timeoutMs = REQUEST_TIMEOUT_MS) {
@@ -108,10 +118,18 @@ async function requestJson(baseUrl, path, init, timeoutMs) {
   } catch (e) {
     return { status: 0, ok: false, data: void 0, error: `network_error: ${(0, import_err_text.errText)(e)}` };
   }
+  const answeredAt = Date.now();
   try {
-    return await toJsonResult(res);
+    return { ...await toJsonResult(res), answeredAt, answeredStatus: res.status };
   } catch (e) {
-    return { status: 0, ok: false, data: void 0, error: `network_error: ${(0, import_err_text.errText)(e)}` };
+    return {
+      status: 0,
+      ok: false,
+      data: void 0,
+      error: `network_error: ${(0, import_err_text.errText)(e)}`,
+      answeredAt,
+      answeredStatus: res.status
+    };
   }
 }
 async function toJsonResult(res) {
@@ -220,6 +238,7 @@ async function readBodyCapped(res, maxBytes) {
   putJson,
   rateLimitText,
   readBodyCapped,
-  retryAfterMs
+  retryAfterMs,
+  spokenDuration
 });
 //# sourceMappingURL=http.js.map

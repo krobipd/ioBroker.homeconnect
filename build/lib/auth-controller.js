@@ -18,14 +18,18 @@ var __copyProps = (to, from, except, desc) => {
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 var auth_controller_exports = {};
 __export(auth_controller_exports, {
+  APP_SIGN_IN_REQUIRED: () => APP_SIGN_IN_REQUIRED,
   AUTH_RETRY_MS: () => AUTH_RETRY_MS,
+  AppSignInError: () => AppSignInError,
   AuthController: () => AuthController,
   SIGN_IN_REQUIRED: () => SIGN_IN_REQUIRED,
   SIGN_IN_WINDOW_MS: () => SIGN_IN_WINDOW_MS,
   SLOW_DOWN_STEP_MS: () => SLOW_DOWN_STEP_MS
 });
 module.exports = __toCommonJS(auth_controller_exports);
+var import_node_crypto = require("node:crypto");
 var import_oauth = require("./oauth");
+var import_app_client = require("./app-client");
 var import_err_text = require("./err-text");
 var import_sign_in_help = require("./sign-in-help");
 const AUTH_RETRY_MS = 30 * 1e3;
@@ -34,6 +38,16 @@ const DEVICE_FLOW_RETRY_MS = 5 * 60 * 1e3;
 const SLOW_DOWN_STEP_MS = 5e3;
 const SIGN_IN_WINDOW_MS = 60 * 6e4;
 const SIGN_IN_REQUIRED = "Home Connect sign-in required \u2014 open the adapter settings and follow the sign-in link shown there.";
+const APP_SIGN_IN_REQUIRED = "Home Connect sign-in required \u2014 open the adapter settings, open the sign-in page and paste the address it ends on.";
+class AppSignInError extends Error {
+  /**
+   * @param message what the panel shows
+   */
+  constructor(message) {
+    super(message);
+    this.name = "AppSignInError";
+  }
+}
 const CODE_ENDED_ERRORS = /* @__PURE__ */ new Set(["access_denied", "expired_token", "invalid_grant"]);
 const CONFIG_ERRORS = /* @__PURE__ */ new Set([
   "invalid_client",
@@ -45,14 +59,21 @@ const CONFIG_ERRORS = /* @__PURE__ */ new Set([
 function isLoginOver(code) {
   return code === "invalid_grant" || code !== void 0 && CONFIG_ERRORS.has(code);
 }
+function isOutage(e) {
+  return e.status !== void 0 && (e.status === 0 || e.status >= 500);
+}
 class AuthController {
   /**
    * @param auth the configured OAuth flow driver
    * @param port the injected adapter capabilities
+   * @param options the sign-in way and the base URL of the app's sign-in page
    */
-  constructor(auth, port) {
+  constructor(auth, port, options = {}) {
     this.auth = auth;
     this.port = port;
+    var _a, _b;
+    this.mode = (_a = options.mode) != null ? _a : "api";
+    this.baseUrl = (_b = options.baseUrl) != null ? _b : "https://api.home-connect.com";
   }
   auth;
   port;
@@ -86,6 +107,36 @@ class AuthController {
    * wait for the answer loses the only valid key.
    */
   inflight = /* @__PURE__ */ new Set();
+  /** The way this instance signs in. */
+  mode;
+  /** The API base URL of the app's sign-in page. */
+  baseUrl;
+  /** The open app sign-in: its PKCE verifier (memory only) and when the link was made. */
+  appPending;
+  /** How the last pasted address carried its code — for the diagnostics report, never the code. */
+  pastedForm;
+  /** How the last pasted address carried its code, if one was pasted. */
+  get lastPastedForm() {
+    return this.pastedForm;
+  }
+  /**
+   * What the diagnostics report learns about the current token — kind and times, never a token value.
+   *
+   * @returns the token's description, or undefined while not signed in
+   */
+  tokenInfo() {
+    const token = this.token;
+    if (!token) {
+      return void 0;
+    }
+    return {
+      mode: (0, import_oauth.storedMode)(token),
+      scopes: token.scope.split(/\s+/).filter((part) => part.length > 0),
+      issuedAt: token.accessLifetimeMs !== void 0 ? new Date(token.accessExpires - token.accessLifetimeMs).toISOString() : void 0,
+      expiresAt: new Date(token.accessExpires).toISOString(),
+      lifetimeAssumed: token.lifetimeAssumed === true
+    };
+  }
   /** The current access token, or undefined while not signed in. */
   get accessToken() {
     var _a;
@@ -177,13 +228,129 @@ class AuthController {
         }
       }
     }
+    await this.needSignIn();
+  }
+  /**
+   * A new sign-in is needed: the device flow in the developer access; in the app access the controller waits for the
+   * user — Home Connect refuses the device flow for the app's client.
+   */
+  async needSignIn() {
+    if (this.mode === "app") {
+      await this.awaitAppSignIn();
+      return;
+    }
     await this.runDeviceFlow();
+  }
+  /**
+   * The app access waits for the user to sign in in the browser: not connected, the notification and the info line
+   * once per episode, no timer and no request. An open sign-in link stays.
+   */
+  async awaitAppSignIn() {
+    if (this.stopped) {
+      return;
+    }
+    await this.port.setConnected(false);
+    if (!this.appPending) {
+      await this.port.setVerificationUrl("");
+    }
+    if (!this.signInAnnounced) {
+      this.port.log.info(APP_SIGN_IN_REQUIRED);
+      this.port.notify(APP_SIGN_IN_REQUIRED);
+      this.signInAnnounced = true;
+    }
+  }
+  /**
+   * The app access: publish a fresh sign-in page (PKCE, login prompt) and hold its verifier in memory. A new link
+   * replaces an open one; a link lives {@link SIGN_IN_WINDOW_MS}; a restart forgets it.
+   *
+   * @returns the address of the sign-in page
+   * @throws {AppSignInError} in the developer access, while stopping or when already signed in
+   */
+  async appSignInLink() {
+    this.requireApp();
+    if (this.token) {
+      throw new AppSignInError('Already signed in \u2014 use "Reset sign-in" to sign in with another account.');
+    }
+    const verifier = (0, import_app_client.makeVerifier)();
+    const link = (0, import_app_client.appAuthorizeUrl)(
+      this.baseUrl,
+      verifier,
+      (0, import_node_crypto.randomBytes)(16).toString("base64url"),
+      (0, import_node_crypto.randomBytes)(16).toString("base64url")
+    );
+    this.appPending = { verifier, createdAt: this.now() };
+    await this.port.setVerificationUrl(link);
+    return link;
+  }
+  /**
+   * The app access: take the address the user pasted, exchange its code once with the open link's verifier and sign
+   * in. Nothing of the address reaches a log line.
+   *
+   * @param pasted what the panel sent (unchecked)
+   * @returns the answer for the panel
+   * @throws {AppSignInError} with the reason when no link is open, the address carries no code, or Home Connect refused
+   *   or did not answer
+   */
+  async completeAppSignIn(pasted) {
+    var _a, _b, _c, _d;
+    this.requireApp();
+    const pending = this.appPending;
+    if (!pending || this.now() - pending.createdAt >= SIGN_IN_WINDOW_MS) {
+      if (pending) {
+        this.appPending = void 0;
+        await this.port.setVerificationUrl("");
+      }
+      throw new AppSignInError("no sign-in link is open \u2014 request a new one");
+    }
+    const found = (0, import_app_client.codeFrom)(pasted);
+    if ("refused" in found) {
+      throw new AppSignInError(found.refused);
+    }
+    this.pastedForm = found.form;
+    this.appPending = void 0;
+    try {
+      await this.track((async () => this.applyToken(await this.auth.exchangeCode(found.code, pending.verifier)))());
+    } catch (e) {
+      if (e instanceof import_oauth.OAuthError && isOutage(e)) {
+        (_a = this.appPending) != null ? _a : this.appPending = pending;
+        this.port.log.debug(`the sign-in code exchange got no answer: status ${(_b = e.status) != null ? _b : 0}`);
+        throw new AppSignInError("Home Connect did not answer \u2014 paste the address again in a moment.");
+      }
+      if (!this.appPending) {
+        await this.port.setVerificationUrl("");
+      }
+      if (e instanceof import_oauth.OAuthError) {
+        await this.reportRefusal(e);
+        this.port.log.warn(`Home Connect refused the sign-in: ${(_d = e.oauthError) != null ? _d : `status ${(_c = e.status) != null ? _c : 0}`}.`);
+        throw new AppSignInError(`Home Connect refused the sign-in: ${e.message.replace(/^[^:]*: /, "")}`);
+      }
+      throw e;
+    }
+    this.appPending = void 0;
+    await this.port.setVerificationUrl("");
+    this.port.log.info("Home Connect: signed in (app access).");
+    await this.signedIn();
+    return "Signed in to Home Connect.";
+  }
+  /**
+   * Refuse an app sign-in step outside the app access or while stopping.
+   *
+   * @throws {AppSignInError} with the reason
+   */
+  requireApp() {
+    if (this.stopped) {
+      throw new AppSignInError("The adapter is stopping.");
+    }
+    if (this.mode !== "app") {
+      throw new AppSignInError("The instance runs with the developer access \u2014 save the settings first.");
+    }
   }
   /**
    * Start (or restart) the device flow: publish the verification URL, announce
    * the sign-in once per episode (notification + info; later cycles only renew
    * the link on debug), then poll until approved. A failed start (network,
-   * rejected credentials) retries after a pause instead of giving up.
+   * rejected credentials) retries after a pause instead of giving up; only a
+   * refusal is published and warned about, an outage stays on debug.
    */
   async runDeviceFlow() {
     var _a, _b;
@@ -199,12 +366,14 @@ class AuthController {
     try {
       dev = await this.auth.startDeviceFlow();
     } catch (e) {
-      if (e instanceof import_oauth.OAuthError && e.oauthError !== void 0) {
-        await this.reportRefusal(e);
+      const outage = e instanceof import_oauth.OAuthError && isOutage(e);
+      const refusal = e instanceof import_oauth.OAuthError && e.oauthError !== void 0 && !outage ? e : void 0;
+      if (refusal) {
+        await this.reportRefusal(refusal);
       }
-      const level = this.startWarned ? "debug" : "warn";
-      this.startWarned = true;
-      const hint = e instanceof import_oauth.OAuthError && e.oauthError !== void 0 ? ` ${(0, import_sign_in_help.signInHint)(e.oauthError, e.description)}` : "";
+      const level = outage || this.startWarned ? "debug" : "warn";
+      this.startWarned || (this.startWarned = !outage);
+      const hint = refusal ? ` ${(0, import_sign_in_help.signInHint)(refusal.oauthError, refusal.description)}` : "";
       this.port.log[level](
         `Could not start the Home Connect sign-in (${(0, import_err_text.errText)(e)}).${hint} Next attempt in 5 minutes.`
       );
@@ -253,6 +422,11 @@ class AuthController {
     if (this.stopped) {
       return "The adapter is stopping.";
     }
+    if (this.mode === "app") {
+      throw new AppSignInError(
+        "The instance uses the Home Connect app access \u2014 open the sign-in page instead of requesting a link."
+      );
+    }
     if (this.token) {
       return 'Already signed in \u2014 use "Reset sign-in" to sign in with another account.';
     }
@@ -284,6 +458,12 @@ class AuthController {
     await this.port.clearStoredLogin();
     await this.port.setConnected(false);
     this.port.log.info("Home Connect login reset \u2014 a new sign-in follows.");
+    if (this.mode === "app") {
+      this.signInAnnounced = false;
+      this.appPending = void 0;
+      await this.awaitAppSignIn();
+      return "Signed out \u2014 open the sign-in page to sign in again.";
+    }
     return this.requestSignIn();
   }
   /** Cancel the device-flow poll and a pending retry. */
@@ -508,7 +688,7 @@ class AuthController {
             );
             this.token = void 0;
             this.episodeStartedAt = void 0;
-            void this.guard(() => this.runDeviceFlow());
+            void this.guard(() => this.needSignIn());
           } else if (this.stopped) {
             this.port.log.debug(`refresh failed after stop: ${(0, import_err_text.errText)(e)}`);
           } else {
@@ -543,7 +723,9 @@ class AuthController {
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
+  APP_SIGN_IN_REQUIRED,
   AUTH_RETRY_MS,
+  AppSignInError,
   AuthController,
   SIGN_IN_REQUIRED,
   SIGN_IN_WINDOW_MS,

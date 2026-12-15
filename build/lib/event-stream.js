@@ -18,6 +18,7 @@ var __copyProps = (to, from, except, desc) => {
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 var event_stream_exports = {};
 __export(event_stream_exports, {
+  EVENTS_PATH: () => EVENTS_PATH,
   EventStream: () => EventStream
 });
 module.exports = __toCommonJS(event_stream_exports);
@@ -166,13 +167,17 @@ class EventStream {
   }
   /** One connection: stream frames to the parser until it closes or errors. */
   async streamOnce() {
-    var _a, _b, _c, _d;
-    if (this.deps.takeSlot && !await this.deps.takeSlot() || this.stopped) {
+    var _a, _b;
+    const place = this.deps.takeSlot ? await this.deps.takeSlot() : void 0;
+    if (this.deps.takeSlot && !place) {
       return;
     }
-    const token = this.deps.getAccessToken();
+    const token = this.stopped ? void 0 : this.deps.getAccessToken();
     if (!token) {
-      this.failures++;
+      place == null ? void 0 : place.ended();
+      if (!this.stopped) {
+        this.failures++;
+      }
       return;
     }
     const abort = new AbortController();
@@ -189,8 +194,9 @@ class EventStream {
         headers: { authorization: `Bearer ${token}`, accept: "text/event-stream" },
         signal: abort.signal
       });
-      (_b = (_a = this.deps).markSent) == null ? void 0 : _b.call(_a);
+      place == null ? void 0 : place.sent();
       const res = await opening;
+      place == null ? void 0 : place.answered(res.status);
       this.clearConnectTimer();
       if (!res.ok) {
         const refusal = await this.readRefusedKey(res, abort);
@@ -199,7 +205,7 @@ class EventStream {
         if (res.status === 429) {
           const pause = retryMs != null ? retryMs : RATE_LIMIT_FALLBACK_MS;
           this.rateLimitedUntil = this.now() + pause;
-          (_d = (_c = this.deps).onRateLimited) == null ? void 0 : _d.call(_c, pause);
+          (_b = (_a = this.deps).onRateLimited) == null ? void 0 : _b.call(_a, pause);
         }
         if (res.status === 401 && this.deps.onUnauthorized) {
           await this.deps.onUnauthorized();
@@ -239,6 +245,7 @@ class EventStream {
       this.clearKeepAlive();
       this.clearConnectTimer();
       this.abort = void 0;
+      place == null ? void 0 : place.ended();
     }
   }
   /**
@@ -341,6 +348,7 @@ class EventStream {
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
+  EVENTS_PATH,
   EventStream
 });
 //# sourceMappingURL=event-stream.js.map

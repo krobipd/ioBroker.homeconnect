@@ -28,6 +28,7 @@ var import_err_text = require("../err-text");
 var import_report_file = require("./report-file");
 const REPORT_COOLDOWN_MS = 2e3;
 const REPORT_KEEP_MS = 10 * 6e4;
+const STOPPING = { error: "the adapter is stopping \u2014 no report" };
 function onceEach(value) {
   const seen = /* @__PURE__ */ new Map();
   const walk = (node, pointer) => {
@@ -65,10 +66,10 @@ class ReportJobs {
   }
   source;
   now;
-  running = /* @__PURE__ */ new Set();
   finished = /* @__PURE__ */ new Map();
   jobs = /* @__PURE__ */ new Map();
   jobCount = 0;
+  stopped = false;
   /**
    * Answer one `diagnostics` message.
    *
@@ -76,6 +77,9 @@ class ReportJobs {
    * @returns the answer for the card
    */
   handle(payload) {
+    if (this.stopped) {
+      return Promise.resolve(STOPPING);
+    }
     const { action, device, job } = typeof payload === "object" && payload !== null ? payload : {};
     this.dropUnfetched();
     if (action === "list") {
@@ -108,18 +112,22 @@ class ReportJobs {
    * @returns the job, or why there is none
    */
   start(deviceId) {
+    if (this.stopped) {
+      return STOPPING;
+    }
     for (const [id2, job2] of this.jobs) {
       if (job2.device === deviceId && !job2.result) {
         return { job: id2 };
       }
     }
-    if (!this.source.devices().some((d) => d.id === deviceId)) {
+    const device = this.source.devices().find((d) => d.id === deviceId);
+    if (!device) {
       return { error: `unknown device '${deviceId}'` };
     }
     const id = `${deviceId}#${++this.jobCount}`;
     const job = { device: deviceId };
     this.jobs.set(id, job);
-    void this.make(deviceId).then((result) => {
+    void this.make(device).then((result) => {
       job.result = result;
       job.doneAt = this.now();
     });
@@ -142,6 +150,16 @@ class ReportJobs {
     this.jobs.delete(id);
     return job.result;
   }
+  /**
+   * Stop for the adapter's `onUnload`, before its `callback`: every job is dropped, no message starts a new one, and a
+   * report still being made ends after the step it is in, without its file and without its log line. Round 165 (govee
+   * 2026-10-31, server log): four reports were finished through TERMINATE, and the host killed the process after
+   * stopTimeout; the same instance without a job stopped in 0.7 s.
+   */
+  stop() {
+    this.stopped = true;
+    this.jobs.clear();
+  }
   /** Drop the finished reports nobody fetched within REPORT_KEEP_MS. */
   dropUnfetched() {
     const now = this.now();
@@ -154,20 +172,18 @@ class ReportJobs {
   /**
    * Make one device's report: the live read only for a connected device, then the adapter's body inside the frame.
    *
-   * @param deviceId the device id
+   * Round 157 (master audit M7/M8): `start` hands over the device it found and never starts a second job for a device
+   * with an open one — the lookup and the "running" set here were branches no caller reached.
+   *
+   * @param device the device `start` found
    * @returns the report, or why there is none
    */
-  async make(deviceId) {
+  async make(device) {
     var _a;
-    const device = this.source.devices().find((d) => d.id === deviceId);
-    const now = this.now();
-    if (!device) {
-      return { error: `unknown device '${deviceId}'` };
-    }
-    if (this.running.has(deviceId) || now - ((_a = this.finished.get(deviceId)) != null ? _a : -Infinity) < REPORT_COOLDOWN_MS) {
+    const deviceId = device.id;
+    if (this.now() - ((_a = this.finished.get(deviceId)) != null ? _a : -Infinity) < REPORT_COOLDOWN_MS) {
       return { error: "a report for this device is being made right now \u2014 try again in a moment" };
     }
-    this.running.add(deviceId);
     try {
       let live;
       let liveError;
@@ -178,7 +194,13 @@ class ReportJobs {
           liveError = (0, import_err_text.errText)(e);
         }
       }
+      if (this.stopped) {
+        return STOPPING;
+      }
       const body = await this.source.build(deviceId, live, liveError);
+      if (this.stopped) {
+        return STOPPING;
+      }
       const made = new Date(this.now());
       const frame = (0, import_report_file.reportFrame)(this.source.adapter, this.source.version, made, device.connected);
       const liveRead = !device.connected ? "not connected" : liveError !== void 0 ? "failed" : live === void 0 || live === null ? "nothing" : "read";
@@ -187,11 +209,13 @@ class ReportJobs {
       const head = { ...frame, liveRead };
       return { fileName, content: JSON.stringify(onceEach({ ...head, ...body.content, ...head }), null, 2) };
     } catch (e) {
+      if (this.stopped) {
+        return STOPPING;
+      }
       const reason = (0, import_err_text.errText)(e);
       this.source.log.warn(`${deviceId}: diagnostics report failed: ${reason}`);
       return { error: `report failed: ${reason}` };
     } finally {
-      this.running.delete(deviceId);
       this.finished.set(deviceId, this.now());
     }
   }

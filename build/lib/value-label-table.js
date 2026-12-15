@@ -24,7 +24,7 @@ __export(value_label_table_exports, {
 module.exports = __toCommonJS(value_label_table_exports);
 const LABEL_LANGUAGES = ["en", "de", "ru", "pt", "nl", "fr", "it", "es", "pl", "uk", "zh-cn"];
 const VALUE_LABELS = {
-  "001": [
+  "favorite.001": [
     "Favourite 1",
     "Favorit 1",
     "\u0418\u0437\u0431\u0440\u0430\u043D\u043D\u043E\u0435 1",
@@ -37,7 +37,7 @@ const VALUE_LABELS = {
     "\u041E\u0431\u0440\u0430\u043D\u0435 1",
     "\u6536\u85CF 1"
   ],
-  "002": [
+  "favorite.002": [
     "Favourite 2",
     "Favorit 2",
     "\u0418\u0437\u0431\u0440\u0430\u043D\u043D\u043E\u0435 2",
@@ -50,7 +50,7 @@ const VALUE_LABELS = {
     "\u041E\u0431\u0440\u0430\u043D\u0435 2",
     "\u6536\u85CF 2"
   ],
-  "003": [
+  "favorite.003": [
     "Favourite 3",
     "Favorit 3",
     "\u0418\u0437\u0431\u0440\u0430\u043D\u043D\u043E\u0435 3",
@@ -63,7 +63,7 @@ const VALUE_LABELS = {
     "\u041E\u0431\u0440\u0430\u043D\u0435 3",
     "\u6536\u85CF 3"
   ],
-  "004": [
+  "favorite.004": [
     "Favourite 4",
     "Favorit 4",
     "\u0418\u0437\u0431\u0440\u0430\u043D\u043D\u043E\u0435 4",
@@ -76,7 +76,7 @@ const VALUE_LABELS = {
     "\u041E\u0431\u0440\u0430\u043D\u0435 4",
     "\u6536\u85CF 4"
   ],
-  "005": [
+  "favorite.005": [
     "Favourite 5",
     "Favorit 5",
     "\u0418\u0437\u0431\u0440\u0430\u043D\u043D\u043E\u0435 5",
@@ -89,7 +89,7 @@ const VALUE_LABELS = {
     "\u041E\u0431\u0440\u0430\u043D\u0435 5",
     "\u6536\u85CF 5"
   ],
-  "006": [
+  "favorite.006": [
     "Favourite 6",
     "Favorit 6",
     "\u0418\u0437\u0431\u0440\u0430\u043D\u043D\u043E\u0435 6",
@@ -102,7 +102,7 @@ const VALUE_LABELS = {
     "\u041E\u0431\u0440\u0430\u043D\u0435 6",
     "\u6536\u85CF 6"
   ],
-  "007": [
+  "favorite.007": [
     "Favourite 7",
     "Favorit 7",
     "\u0418\u0437\u0431\u0440\u0430\u043D\u043D\u043E\u0435 7",
@@ -115,7 +115,7 @@ const VALUE_LABELS = {
     "\u041E\u0431\u0440\u0430\u043D\u0435 7",
     "\u6536\u85CF 7"
   ],
-  "008": [
+  "favorite.008": [
     "Favourite 8",
     "Favorit 8",
     "\u0418\u0437\u0431\u0440\u0430\u043D\u043D\u043E\u0435 8",
@@ -128,7 +128,7 @@ const VALUE_LABELS = {
     "\u041E\u0431\u0440\u0430\u043D\u0435 8",
     "\u6536\u85CF 8"
   ],
-  "009": [
+  "favorite.009": [
     "Favourite 9",
     "Favorit 9",
     "\u0418\u0437\u0431\u0440\u0430\u043D\u043D\u043E\u0435 9",
@@ -141,7 +141,7 @@ const VALUE_LABELS = {
     "\u041E\u0431\u0440\u0430\u043D\u0435 9",
     "\u6536\u85CF 9"
   ],
-  "010": [
+  "favorite.010": [
     "Favourite 10",
     "Favorit 10",
     "\u0418\u0437\u0431\u0440\u0430\u043D\u043D\u043E\u0435 10",
@@ -154,7 +154,7 @@ const VALUE_LABELS = {
     "\u041E\u0431\u0440\u0430\u043D\u0435 10",
     "\u6536\u85CF 10"
   ],
-  "011": [
+  "favorite.011": [
     "Favourite 11",
     "Favorit 11",
     "\u0418\u0437\u0431\u0440\u0430\u043D\u043D\u043E\u0435 11",
@@ -167,7 +167,7 @@ const VALUE_LABELS = {
     "\u041E\u0431\u0440\u0430\u043D\u0435 11",
     "\u6536\u85CF 11"
   ],
-  "012": [
+  "favorite.012": [
     "Favourite 12",
     "Favorit 12",
     "\u0418\u0437\u0431\u0440\u0430\u043D\u043D\u043E\u0435 12",
@@ -180,7 +180,7 @@ const VALUE_LABELS = {
     "\u041E\u0431\u0440\u0430\u043D\u0435 12",
     "\u6536\u85CF 12"
   ],
-  "013": [
+  "favorite.013": [
     "Favourite 13",
     "Favorit 13",
     "\u0418\u0437\u0431\u0440\u0430\u043D\u043D\u043E\u0435 13",
@@ -193,7 +193,7 @@ const VALUE_LABELS = {
     "\u041E\u0431\u0440\u0430\u043D\u0435 13",
     "\u6536\u85CF 13"
   ],
-  "014": [
+  "favorite.014": [
     "Favourite 14",
     "Favorit 14",
     "\u0418\u0437\u0431\u0440\u0430\u043D\u043D\u043E\u0435 14",
@@ -206,7 +206,7 @@ const VALUE_LABELS = {
     "\u041E\u0431\u0440\u0430\u043D\u0435 14",
     "\u6536\u85CF 14"
   ],
-  "015": [
+  "favorite.015": [
     "Favourite 15",
     "Favorit 15",
     "\u0418\u0437\u0431\u0440\u0430\u043D\u043D\u043E\u0435 15",
@@ -219,7 +219,7 @@ const VALUE_LABELS = {
     "\u041E\u0431\u0440\u0430\u043D\u0435 15",
     "\u6536\u85CF 15"
   ],
-  "016": [
+  "favorite.016": [
     "Favourite 16",
     "Favorit 16",
     "\u0418\u0437\u0431\u0440\u0430\u043D\u043D\u043E\u0435 16",
@@ -232,7 +232,7 @@ const VALUE_LABELS = {
     "\u041E\u0431\u0440\u0430\u043D\u0435 16",
     "\u6536\u85CF 16"
   ],
-  "017": [
+  "favorite.017": [
     "Favourite 17",
     "Favorit 17",
     "\u0418\u0437\u0431\u0440\u0430\u043D\u043D\u043E\u0435 17",
@@ -245,7 +245,7 @@ const VALUE_LABELS = {
     "\u041E\u0431\u0440\u0430\u043D\u0435 17",
     "\u6536\u85CF 17"
   ],
-  "018": [
+  "favorite.018": [
     "Favourite 18",
     "Favorit 18",
     "\u0418\u0437\u0431\u0440\u0430\u043D\u043D\u043E\u0435 18",
@@ -258,7 +258,7 @@ const VALUE_LABELS = {
     "\u041E\u0431\u0440\u0430\u043D\u0435 18",
     "\u6536\u85CF 18"
   ],
-  "019": [
+  "favorite.019": [
     "Favourite 19",
     "Favorit 19",
     "\u0418\u0437\u0431\u0440\u0430\u043D\u043D\u043E\u0435 19",
@@ -271,7 +271,7 @@ const VALUE_LABELS = {
     "\u041E\u0431\u0440\u0430\u043D\u0435 19",
     "\u6536\u85CF 19"
   ],
-  "020": [
+  "favorite.020": [
     "Favourite 20",
     "Favorit 20",
     "\u0418\u0437\u0431\u0440\u0430\u043D\u043D\u043E\u0435 20",
@@ -299,7 +299,7 @@ const VALUE_LABELS = {
   ],
   "10a": ["10 A", "10 A", "10 A", "10 A", "10 A", "10 A", "10 A", "10 A", "10 A", "10 A", "10 A"],
   "10percent": ["10 %", "10 %", "10 %", "10 %", "10 %", "10 %", "10 %", "10 %", "10 %", "10 %", "10 %"],
-  120: [
+  "washanddry.120": [
     "Wash & dry 120'",
     "Waschen & Trocknen 120'",
     "\u0421\u0442\u0438\u0440\u043A\u0430 \u0438 \u0441\u0443\u0448\u043A\u0430 120'",
@@ -458,7 +458,7 @@ const VALUE_LABELS = {
     "1 \u0440\u0456\u0447",
     "1 \u4EF6"
   ],
-  20: [
+  "washanddry.20": [
     "Wash & dry 20'",
     "Waschen & Trocknen 20'",
     "\u0421\u0442\u0438\u0440\u043A\u0430 \u0438 \u0441\u0443\u0448\u043A\u0430 20'",
@@ -529,7 +529,7 @@ const VALUE_LABELS = {
     "3D \u70ED\u98CE"
   ],
   "40percent": ["40 %", "40 %", "40 %", "40 %", "40 %", "40 %", "40 %", "40 %", "40 %", "40 %", "40 %"],
-  45: [
+  "washanddry.45": [
     "Wash & dry 45'",
     "Waschen & Trocknen 45'",
     "\u0421\u0442\u0438\u0440\u043A\u0430 \u0438 \u0441\u0443\u0448\u043A\u0430 45'",
@@ -547,7 +547,7 @@ const VALUE_LABELS = {
   "50percent": ["50 %", "50 %", "50 %", "50 %", "50 %", "50 %", "50 %", "50 %", "50 %", "50 %", "50 %"],
   "55c": ["55 \xB0C", "55 \xB0C", "55 \xB0C", "55 \xB0C", "55 \xB0C", "55 \xB0C", "55 \xB0C", "55 \xB0C", "55 \xB0C", "55 \xB0C", "55 \xB0C"],
   "55percent": ["55 %", "55 %", "55 %", "55 %", "55 %", "55 %", "55 %", "55 %", "55 %", "55 %", "55 %"],
-  59: [
+  "washanddry.59": [
     "Wash & dry 59'",
     "Waschen & Trocknen 59'",
     "\u0421\u0442\u0438\u0440\u043A\u0430 \u0438 \u0441\u0443\u0448\u043A\u0430 59'",
@@ -573,7 +573,7 @@ const VALUE_LABELS = {
     "5 \u0440\u0435\u0447\u0435\u0439",
     "5 \u4EF6"
   ],
-  60: [
+  "washanddry.60": [
     "Wash & dry 60'",
     "Waschen & Trocknen 60'",
     "\u0421\u0442\u0438\u0440\u043A\u0430 \u0438 \u0441\u0443\u0448\u043A\u0430 60'",
@@ -614,7 +614,7 @@ const VALUE_LABELS = {
   "85c": ["85 \xB0C", "85 \xB0C", "85 \xB0C", "85 \xB0C", "85 \xB0C", "85 \xB0C", "85 \xB0C", "85 \xB0C", "85 \xB0C", "85 \xB0C", "85 \xB0C"],
   "85percent": ["85 %", "85 %", "85 %", "85 %", "85 %", "85 %", "85 %", "85 %", "85 %", "85 %", "85 %"],
   "88c": ["88 \xB0C", "88 \xB0C", "88 \xB0C", "88 \xB0C", "88 \xB0C", "88 \xB0C", "88 \xB0C", "88 \xB0C", "88 \xB0C", "88 \xB0C", "88 \xB0C"],
-  90: [
+  "washanddry.90": [
     "Wash & dry 90'",
     "Waschen & Trocknen 90'",
     "\u0421\u0442\u0438\u0440\u043A\u0430 \u0438 \u0441\u0443\u0448\u043A\u0430 90'",
@@ -1315,6 +1315,32 @@ const VALUE_LABELS = {
     "\u0421\u0432\u0438\u043D\u044F\u0447\u0430 \u0448\u0438\u044F \u0431\u0435\u0437 \u043A\u0456\u0441\u0442\u043A\u0438",
     "\u53BB\u9AA8\u732A\u9888\u8089"
   ],
+  boost1: [
+    "Pan boost",
+    "Pfannen-Boost",
+    "\u0411\u0443\u0441\u0442\u0435\u0440 \u0434\u043B\u044F \u0441\u043A\u043E\u0432\u043E\u0440\u043E\u0434",
+    "Boost para frigideiras",
+    "Boost voor koekenpannen",
+    "Boost po\xEAles",
+    "Boost per padelle",
+    "Boost para sartenes",
+    "Boost do patelni",
+    "\u0411\u0443\u0441\u0442\u0435\u0440 \u0434\u043B\u044F \u0441\u043A\u043E\u0432\u043E\u0440\u0456\u0434\u043E\u043A",
+    "\u714E\u9505\u52A0\u901F"
+  ],
+  boost2: [
+    "Pot boost",
+    "Topf-Boost",
+    "\u0411\u0443\u0441\u0442\u0435\u0440 \u0434\u043B\u044F \u043A\u0430\u0441\u0442\u0440\u044E\u043B\u044C",
+    "Boost para tachos",
+    "Boost voor kookpannen",
+    "Boost casseroles",
+    "Boost per pentole",
+    "Boost para ollas",
+    "Boost do garnk\xF3w",
+    "\u0411\u0443\u0441\u0442\u0435\u0440 \u0434\u043B\u044F \u043A\u0430\u0441\u0442\u0440\u0443\u043B\u044C",
+    "\u6C64\u9505\u52A0\u901F"
+  ],
   boostlevel1: [
     "Boost 1",
     "Intensivstufe 1",
@@ -1603,6 +1629,33 @@ const VALUE_LABELS = {
     "\u7126\u7CD6\u5316"
   ],
   celsius: ["\xB0C", "\xB0C", "\xB0C", "\xB0C", "\xB0C", "\xB0C", "\xB0C", "\xB0C", "\xB0C", "\xB0C", "\xB0C"],
+  center: ["Centre", "Mitte", "\u0426\u0435\u043D\u0442\u0440", "Centro", "Midden", "Centre", "Centro", "Centro", "\u015Arodek", "\u0426\u0435\u043D\u0442\u0440", "\u4E2D\u95F4"],
+  centeradd1: [
+    "Centre, 1st extension",
+    "Mitte, 1. Erweiterung",
+    "\u0426\u0435\u043D\u0442\u0440, 1-\u0435 \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u0435",
+    "Centro, 1.\xAA extens\xE3o",
+    "Midden, 1e uitbreiding",
+    "Centre, 1re extension",
+    "Centro, 1\xAA estensione",
+    "Centro, 1.\xAA extensi\xF3n",
+    "\u015Arodek, 1. rozszerzenie",
+    "\u0426\u0435\u043D\u0442\u0440, 1-\u0448\u0435 \u0440\u043E\u0437\u0448\u0438\u0440\u0435\u043D\u043D\u044F",
+    "\u4E2D\u95F4, \u7B2C 1 \u6269\u5C55"
+  ],
+  centeradd2: [
+    "Centre, 2nd extension",
+    "Mitte, 2. Erweiterung",
+    "\u0426\u0435\u043D\u0442\u0440, 2-\u0435 \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u0435",
+    "Centro, 2.\xAA extens\xE3o",
+    "Midden, 2e uitbreiding",
+    "Centre, 2e extension",
+    "Centro, 2\xAA estensione",
+    "Centro, 2.\xAA extensi\xF3n",
+    "\u015Arodek, 2. rozszerzenie",
+    "\u0426\u0435\u043D\u0442\u0440, 2-\u0433\u0435 \u0440\u043E\u0437\u0448\u0438\u0440\u0435\u043D\u043D\u044F",
+    "\u4E2D\u95F4, \u7B2C 2 \u6269\u5C55"
+  ],
   charging: [
     "Charging",
     "L\xE4dt",
@@ -4515,6 +4568,84 @@ const VALUE_LABELS = {
     "\u65B0\u9C9C\u5343\u5C42\u9762"
   ],
   front: ["Front", "Vorne", "\u0421\u043F\u0435\u0440\u0435\u0434\u0438", "Frente", "Voor", "Avant", "Davanti", "Delante", "Z przodu", "\u0421\u043F\u0435\u0440\u0435\u0434\u0443", "\u524D\u90E8"],
+  frontcenter: [
+    "Front centre",
+    "Vorne Mitte",
+    "\u0421\u043F\u0435\u0440\u0435\u0434\u0438 \u043F\u043E \u0446\u0435\u043D\u0442\u0440\u0443",
+    "Frente ao centro",
+    "Voor midden",
+    "Avant centre",
+    "Anteriore centrale",
+    "Delantera central",
+    "Prz\xF3d \u015Brodek",
+    "\u0421\u043F\u0435\u0440\u0435\u0434\u0443 \u043F\u043E \u0446\u0435\u043D\u0442\u0440\u0443",
+    "\u524D\u4E2D"
+  ],
+  frontleft: [
+    "Front left",
+    "Vorne links",
+    "\u0421\u043F\u0435\u0440\u0435\u0434\u0438 \u0441\u043B\u0435\u0432\u0430",
+    "Frente esquerda",
+    "Linksvoor",
+    "Avant gauche",
+    "Anteriore sinistra",
+    "Delantera izquierda",
+    "Prz\xF3d lewy",
+    "\u0421\u043F\u0435\u0440\u0435\u0434\u0443 \u043B\u0456\u0432\u043E\u0440\u0443\u0447",
+    "\u5DE6\u524D"
+  ],
+  frontleftadd1: [
+    "Front left, extension",
+    "Vorne links, Erweiterung",
+    "\u0421\u043F\u0435\u0440\u0435\u0434\u0438 \u0441\u043B\u0435\u0432\u0430, \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u0435",
+    "Frente esquerda, extens\xE3o",
+    "Linksvoor, uitbreiding",
+    "Avant gauche, extension",
+    "Anteriore sinistra, estensione",
+    "Delantera izquierda, extensi\xF3n",
+    "Prz\xF3d lewy, rozszerzenie",
+    "\u0421\u043F\u0435\u0440\u0435\u0434\u0443 \u043B\u0456\u0432\u043E\u0440\u0443\u0447, \u0440\u043E\u0437\u0448\u0438\u0440\u0435\u043D\u043D\u044F",
+    "\u5DE6\u524D, \u6269\u5C55"
+  ],
+  frontright: [
+    "Front right",
+    "Vorne rechts",
+    "\u0421\u043F\u0435\u0440\u0435\u0434\u0438 \u0441\u043F\u0440\u0430\u0432\u0430",
+    "Frente direita",
+    "Rechtsvoor",
+    "Avant droit",
+    "Anteriore destra",
+    "Delantera derecha",
+    "Prz\xF3d prawy",
+    "\u0421\u043F\u0435\u0440\u0435\u0434\u0443 \u043F\u0440\u0430\u0432\u043E\u0440\u0443\u0447",
+    "\u53F3\u524D"
+  ],
+  frontrightadd1: [
+    "Front right, extension",
+    "Vorne rechts, Erweiterung",
+    "\u0421\u043F\u0435\u0440\u0435\u0434\u0438 \u0441\u043F\u0440\u0430\u0432\u0430, \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u0435",
+    "Frente direita, extens\xE3o",
+    "Rechtsvoor, uitbreiding",
+    "Avant droit, extension",
+    "Anteriore destra, estensione",
+    "Delantera derecha, extensi\xF3n",
+    "Prz\xF3d prawy, rozszerzenie",
+    "\u0421\u043F\u0435\u0440\u0435\u0434\u0443 \u043F\u0440\u0430\u0432\u043E\u0440\u0443\u0447, \u0440\u043E\u0437\u0448\u0438\u0440\u0435\u043D\u043D\u044F",
+    "\u53F3\u524D, \u6269\u5C55"
+  ],
+  frontrightroast: [
+    "Front right, roaster extension",
+    "Vorne rechts, Br\xE4ter-Erweiterung",
+    "\u0421\u043F\u0435\u0440\u0435\u0434\u0438 \u0441\u043F\u0440\u0430\u0432\u0430, \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u0435 \u0434\u043B\u044F \u0436\u0430\u0440\u043E\u0432\u043D\u0438",
+    "Frente direita, extens\xE3o para assadeira",
+    "Rechtsvoor, braadslede-uitbreiding",
+    "Avant droit, extension r\xF4tissoire",
+    "Anteriore destra, estensione per rostiera",
+    "Delantera derecha, extensi\xF3n para asador",
+    "Prz\xF3d prawy, rozszerzenie do brytfanny",
+    "\u0421\u043F\u0435\u0440\u0435\u0434\u0443 \u043F\u0440\u0430\u0432\u043E\u0440\u0443\u0447, \u0440\u043E\u0437\u0448\u0438\u0440\u0435\u043D\u043D\u044F \u0434\u043B\u044F \u0433\u0443\u0441\u044F\u0442\u043D\u0438\u0446\u0456",
+    "\u53F3\u524D, \u70E4\u76D8\u6269\u5C55"
+  ],
   frostprotection: [
     "Frost protection",
     "Frostschutz",
@@ -5748,6 +5879,45 @@ const VALUE_LABELS = {
     "\u9759\u7F6E"
   ],
   left: ["Left", "Links", "\u0421\u043B\u0435\u0432\u0430", "Esquerda", "Links", "Gauche", "Sinistra", "Izquierda", "Lewy", "\u041B\u0456\u0432\u043E\u0440\u0443\u0447", "\u5DE6"],
+  leftadd1: [
+    "Left, extension",
+    "Links, Erweiterung",
+    "\u0421\u043B\u0435\u0432\u0430, \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u0435",
+    "Esquerda, extens\xE3o",
+    "Links, uitbreiding",
+    "Gauche, extension",
+    "Sinistra, estensione",
+    "Izquierda, extensi\xF3n",
+    "Lewy, rozszerzenie",
+    "\u041B\u0456\u0432\u043E\u0440\u0443\u0447, \u0440\u043E\u0437\u0448\u0438\u0440\u0435\u043D\u043D\u044F",
+    "\u5DE6, \u6269\u5C55"
+  ],
+  leftpartofleft: [
+    "Left zone, left part",
+    "Linke Zone, linker Teil",
+    "\u041B\u0435\u0432\u0430\u044F \u0437\u043E\u043D\u0430, \u043B\u0435\u0432\u0430\u044F \u0447\u0430\u0441\u0442\u044C",
+    "Zona esquerda, parte esquerda",
+    "Linkerzone, linkerdeel",
+    "Zone gauche, partie gauche",
+    "Zona sinistra, parte sinistra",
+    "Zona izquierda, parte izquierda",
+    "Lewe pole, lewa cz\u0119\u015B\u0107",
+    "\u041B\u0456\u0432\u0430 \u0437\u043E\u043D\u0430, \u043B\u0456\u0432\u0430 \u0447\u0430\u0441\u0442\u0438\u043D\u0430",
+    "\u5DE6\u533A, \u5DE6\u534A\u90E8"
+  ],
+  leftpartofright: [
+    "Right zone, left part",
+    "Rechte Zone, linker Teil",
+    "\u041F\u0440\u0430\u0432\u0430\u044F \u0437\u043E\u043D\u0430, \u043B\u0435\u0432\u0430\u044F \u0447\u0430\u0441\u0442\u044C",
+    "Zona direita, parte esquerda",
+    "Rechterzone, linkerdeel",
+    "Zone droite, partie gauche",
+    "Zona destra, parte sinistra",
+    "Zona derecha, parte izquierda",
+    "Prawe pole, lewa cz\u0119\u015B\u0107",
+    "\u041F\u0440\u0430\u0432\u0430 \u0437\u043E\u043D\u0430, \u043B\u0456\u0432\u0430 \u0447\u0430\u0441\u0442\u0438\u043D\u0430",
+    "\u53F3\u533A, \u5DE6\u534A\u90E8"
+  ],
   lessironing: [
     "Less ironing",
     "B\xFCgelleicht",
@@ -5825,6 +5995,19 @@ const VALUE_LABELS = {
     "Poziom 3",
     "\u0420\u0456\u0432\u0435\u043D\u044C 3",
     "3 \u6863"
+  ],
+  level04: [
+    "Level 4",
+    "Stufe 4",
+    "\u0423\u0440\u043E\u0432\u0435\u043D\u044C 4",
+    "N\xEDvel 4",
+    "Stand 4",
+    "Niveau 4",
+    "Livello 4",
+    "Nivel 4",
+    "Poziom 4",
+    "\u0420\u0456\u0432\u0435\u043D\u044C 4",
+    "4 \u6863"
   ],
   level05: [
     "Level 5",
@@ -6577,6 +6760,214 @@ const VALUE_LABELS = {
     "\u041B\u0438\u0448\u0435 \u043C\u0438\u0442\u0442\u044F",
     "\u4EC5\u62D6\u5730"
   ],
+  moveable001: [
+    "Cooking zone 1",
+    "Kochzone 1",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0435\u0432\u0430 1",
+    "Zona de cozedura 1",
+    "Kookzone 1",
+    "Zone de cuisson 1",
+    "Zona di cottura 1",
+    "Zona de cocci\xF3n 1",
+    "Pole grzejne 1",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0456\u0432\u0430\u043D\u043D\u044F 1",
+    "\u70F9\u996A\u533A 1"
+  ],
+  moveable002: [
+    "Cooking zone 2",
+    "Kochzone 2",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0435\u0432\u0430 2",
+    "Zona de cozedura 2",
+    "Kookzone 2",
+    "Zone de cuisson 2",
+    "Zona di cottura 2",
+    "Zona de cocci\xF3n 2",
+    "Pole grzejne 2",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0456\u0432\u0430\u043D\u043D\u044F 2",
+    "\u70F9\u996A\u533A 2"
+  ],
+  moveable003: [
+    "Cooking zone 3",
+    "Kochzone 3",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0435\u0432\u0430 3",
+    "Zona de cozedura 3",
+    "Kookzone 3",
+    "Zone de cuisson 3",
+    "Zona di cottura 3",
+    "Zona de cocci\xF3n 3",
+    "Pole grzejne 3",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0456\u0432\u0430\u043D\u043D\u044F 3",
+    "\u70F9\u996A\u533A 3"
+  ],
+  moveable004: [
+    "Cooking zone 4",
+    "Kochzone 4",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0435\u0432\u0430 4",
+    "Zona de cozedura 4",
+    "Kookzone 4",
+    "Zone de cuisson 4",
+    "Zona di cottura 4",
+    "Zona de cocci\xF3n 4",
+    "Pole grzejne 4",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0456\u0432\u0430\u043D\u043D\u044F 4",
+    "\u70F9\u996A\u533A 4"
+  ],
+  moveable005: [
+    "Cooking zone 5",
+    "Kochzone 5",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0435\u0432\u0430 5",
+    "Zona de cozedura 5",
+    "Kookzone 5",
+    "Zone de cuisson 5",
+    "Zona di cottura 5",
+    "Zona de cocci\xF3n 5",
+    "Pole grzejne 5",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0456\u0432\u0430\u043D\u043D\u044F 5",
+    "\u70F9\u996A\u533A 5"
+  ],
+  moveable006: [
+    "Cooking zone 6",
+    "Kochzone 6",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0435\u0432\u0430 6",
+    "Zona de cozedura 6",
+    "Kookzone 6",
+    "Zone de cuisson 6",
+    "Zona di cottura 6",
+    "Zona de cocci\xF3n 6",
+    "Pole grzejne 6",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0456\u0432\u0430\u043D\u043D\u044F 6",
+    "\u70F9\u996A\u533A 6"
+  ],
+  moveable007: [
+    "Cooking zone 7",
+    "Kochzone 7",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0435\u0432\u0430 7",
+    "Zona de cozedura 7",
+    "Kookzone 7",
+    "Zone de cuisson 7",
+    "Zona di cottura 7",
+    "Zona de cocci\xF3n 7",
+    "Pole grzejne 7",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0456\u0432\u0430\u043D\u043D\u044F 7",
+    "\u70F9\u996A\u533A 7"
+  ],
+  moveable008: [
+    "Cooking zone 8",
+    "Kochzone 8",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0435\u0432\u0430 8",
+    "Zona de cozedura 8",
+    "Kookzone 8",
+    "Zone de cuisson 8",
+    "Zona di cottura 8",
+    "Zona de cocci\xF3n 8",
+    "Pole grzejne 8",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0456\u0432\u0430\u043D\u043D\u044F 8",
+    "\u70F9\u996A\u533A 8"
+  ],
+  moveable009: [
+    "Cooking zone 9",
+    "Kochzone 9",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0435\u0432\u0430 9",
+    "Zona de cozedura 9",
+    "Kookzone 9",
+    "Zone de cuisson 9",
+    "Zona di cottura 9",
+    "Zona de cocci\xF3n 9",
+    "Pole grzejne 9",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0456\u0432\u0430\u043D\u043D\u044F 9",
+    "\u70F9\u996A\u533A 9"
+  ],
+  moveable010: [
+    "Cooking zone 10",
+    "Kochzone 10",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0435\u0432\u0430 10",
+    "Zona de cozedura 10",
+    "Kookzone 10",
+    "Zone de cuisson 10",
+    "Zona di cottura 10",
+    "Zona de cocci\xF3n 10",
+    "Pole grzejne 10",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0456\u0432\u0430\u043D\u043D\u044F 10",
+    "\u70F9\u996A\u533A 10"
+  ],
+  moveable011: [
+    "Cooking zone 11",
+    "Kochzone 11",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0435\u0432\u0430 11",
+    "Zona de cozedura 11",
+    "Kookzone 11",
+    "Zone de cuisson 11",
+    "Zona di cottura 11",
+    "Zona de cocci\xF3n 11",
+    "Pole grzejne 11",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0456\u0432\u0430\u043D\u043D\u044F 11",
+    "\u70F9\u996A\u533A 11"
+  ],
+  moveable012: [
+    "Cooking zone 12",
+    "Kochzone 12",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0435\u0432\u0430 12",
+    "Zona de cozedura 12",
+    "Kookzone 12",
+    "Zone de cuisson 12",
+    "Zona di cottura 12",
+    "Zona de cocci\xF3n 12",
+    "Pole grzejne 12",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0456\u0432\u0430\u043D\u043D\u044F 12",
+    "\u70F9\u996A\u533A 12"
+  ],
+  moveable013: [
+    "Cooking zone 13",
+    "Kochzone 13",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0435\u0432\u0430 13",
+    "Zona de cozedura 13",
+    "Kookzone 13",
+    "Zone de cuisson 13",
+    "Zona di cottura 13",
+    "Zona de cocci\xF3n 13",
+    "Pole grzejne 13",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0456\u0432\u0430\u043D\u043D\u044F 13",
+    "\u70F9\u996A\u533A 13"
+  ],
+  moveable014: [
+    "Cooking zone 14",
+    "Kochzone 14",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0435\u0432\u0430 14",
+    "Zona de cozedura 14",
+    "Kookzone 14",
+    "Zone de cuisson 14",
+    "Zona di cottura 14",
+    "Zona de cocci\xF3n 14",
+    "Pole grzejne 14",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0456\u0432\u0430\u043D\u043D\u044F 14",
+    "\u70F9\u996A\u533A 14"
+  ],
+  moveable015: [
+    "Cooking zone 15",
+    "Kochzone 15",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0435\u0432\u0430 15",
+    "Zona de cozedura 15",
+    "Kookzone 15",
+    "Zone de cuisson 15",
+    "Zona di cottura 15",
+    "Zona de cocci\xF3n 15",
+    "Pole grzejne 15",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0456\u0432\u0430\u043D\u043D\u044F 15",
+    "\u70F9\u996A\u533A 15"
+  ],
+  moveable016: [
+    "Cooking zone 16",
+    "Kochzone 16",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0435\u0432\u0430 16",
+    "Zona de cozedura 16",
+    "Kookzone 16",
+    "Zone de cuisson 16",
+    "Zona di cottura 16",
+    "Zona de cocci\xF3n 16",
+    "Pole grzejne 16",
+    "\u0417\u043E\u043D\u0430 \u043D\u0430\u0433\u0440\u0456\u0432\u0430\u043D\u043D\u044F 16",
+    "\u70F9\u996A\u533A 16"
+  ],
   movingtohome: [
     "Moving home",
     "F\xE4hrt zur Station",
@@ -7131,6 +7522,42 @@ const VALUE_LABELS = {
     "\u041F\u043E\u0442\u0443\u0436\u043D\u0438\u0439",
     "\u5F3A\u529B"
   ],
+  "powerlevel.10": ["1.0", "1.0", "1,0", "1,0", "1,0", "1,0", "1.0", "1,0", "1.0", "1,0", "1.0"],
+  "powerlevel.100": ["10.0", "10.0", "10,0", "10,0", "10,0", "10,0", "10.0", "10,0", "10.0", "10,0", "10.0"],
+  "powerlevel.105": ["10.5", "10.5", "10,5", "10,5", "10,5", "10,5", "10.5", "10,5", "10.5", "10,5", "10.5"],
+  "powerlevel.110": ["11.0", "11.0", "11,0", "11,0", "11,0", "11,0", "11.0", "11,0", "11.0", "11,0", "11.0"],
+  "powerlevel.115": ["11.5", "11.5", "11,5", "11,5", "11,5", "11,5", "11.5", "11,5", "11.5", "11,5", "11.5"],
+  "powerlevel.120": ["12.0", "12.0", "12,0", "12,0", "12,0", "12,0", "12.0", "12,0", "12.0", "12,0", "12.0"],
+  "powerlevel.15": ["1.5", "1.5", "1,5", "1,5", "1,5", "1,5", "1.5", "1,5", "1.5", "1,5", "1.5"],
+  "powerlevel.20": ["2.0", "2.0", "2,0", "2,0", "2,0", "2,0", "2.0", "2,0", "2.0", "2,0", "2.0"],
+  "powerlevel.25": ["2.5", "2.5", "2,5", "2,5", "2,5", "2,5", "2.5", "2,5", "2.5", "2,5", "2.5"],
+  "powerlevel.30": ["3.0", "3.0", "3,0", "3,0", "3,0", "3,0", "3.0", "3,0", "3.0", "3,0", "3.0"],
+  "powerlevel.35": ["3.5", "3.5", "3,5", "3,5", "3,5", "3,5", "3.5", "3,5", "3.5", "3,5", "3.5"],
+  "powerlevel.40": ["4.0", "4.0", "4,0", "4,0", "4,0", "4,0", "4.0", "4,0", "4.0", "4,0", "4.0"],
+  "powerlevel.45": ["4.5", "4.5", "4,5", "4,5", "4,5", "4,5", "4.5", "4,5", "4.5", "4,5", "4.5"],
+  "powerlevel.50": ["5.0", "5.0", "5,0", "5,0", "5,0", "5,0", "5.0", "5,0", "5.0", "5,0", "5.0"],
+  "powerlevel.55": ["5.5", "5.5", "5,5", "5,5", "5,5", "5,5", "5.5", "5,5", "5.5", "5,5", "5.5"],
+  "powerlevel.60": ["6.0", "6.0", "6,0", "6,0", "6,0", "6,0", "6.0", "6,0", "6.0", "6,0", "6.0"],
+  "powerlevel.65": ["6.5", "6.5", "6,5", "6,5", "6,5", "6,5", "6.5", "6,5", "6.5", "6,5", "6.5"],
+  "powerlevel.70": ["7.0", "7.0", "7,0", "7,0", "7,0", "7,0", "7.0", "7,0", "7.0", "7,0", "7.0"],
+  "powerlevel.75": ["7.5", "7.5", "7,5", "7,5", "7,5", "7,5", "7.5", "7,5", "7.5", "7,5", "7.5"],
+  "powerlevel.80": ["8.0", "8.0", "8,0", "8,0", "8,0", "8,0", "8.0", "8,0", "8.0", "8,0", "8.0"],
+  "powerlevel.85": ["8.5", "8.5", "8,5", "8,5", "8,5", "8,5", "8.5", "8,5", "8.5", "8,5", "8.5"],
+  "powerlevel.90": ["9.0", "9.0", "9,0", "9,0", "9,0", "9,0", "9.0", "9,0", "9.0", "9,0", "9.0"],
+  "powerlevel.95": ["9.5", "9.5", "9,5", "9,5", "9,5", "9,5", "9.5", "9,5", "9.5", "9,5", "9.5"],
+  powerlevel00: ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0"],
+  powerlevel01: ["1.0", "1.0", "1,0", "1,0", "1,0", "1,0", "1.0", "1,0", "1.0", "1,0", "1.0"],
+  powerlevel02: ["2.0", "2.0", "2,0", "2,0", "2,0", "2,0", "2.0", "2,0", "2.0", "2,0", "2.0"],
+  powerlevel03: ["3.0", "3.0", "3,0", "3,0", "3,0", "3,0", "3.0", "3,0", "3.0", "3,0", "3.0"],
+  powerlevel04: ["4.0", "4.0", "4,0", "4,0", "4,0", "4,0", "4.0", "4,0", "4.0", "4,0", "4.0"],
+  powerlevel05: ["5.0", "5.0", "5,0", "5,0", "5,0", "5,0", "5.0", "5,0", "5.0", "5,0", "5.0"],
+  powerlevel06: ["6.0", "6.0", "6,0", "6,0", "6,0", "6,0", "6.0", "6,0", "6.0", "6,0", "6.0"],
+  powerlevel07: ["7.0", "7.0", "7,0", "7,0", "7,0", "7,0", "7.0", "7,0", "7.0", "7,0", "7.0"],
+  powerlevel08: ["8.0", "8.0", "8,0", "8,0", "8,0", "8,0", "8.0", "8,0", "8.0", "8,0", "8.0"],
+  powerlevel09: ["9.0", "9.0", "9,0", "9,0", "9,0", "9,0", "9.0", "9,0", "9.0", "9,0", "9.0"],
+  powerlevel10: ["10.0", "10.0", "10,0", "10,0", "10,0", "10,0", "10.0", "10,0", "10.0", "10,0", "10.0"],
+  powerlevel11: ["11.0", "11.0", "11,0", "11,0", "11,0", "11,0", "11.0", "11,0", "11.0", "11,0", "11.0"],
+  powerlevel12: ["12.0", "12.0", "12,0", "12,0", "12,0", "12,0", "12.0", "12,0", "12.0", "12,0", "12.0"],
   powerlevelmode: [
     "Power level",
     "Leistungsstufe",
@@ -7510,6 +7937,72 @@ const VALUE_LABELS = {
     "6 \u6863"
   ],
   ready: ["Ready", "Bereit", "\u0413\u043E\u0442\u043E\u0432\u043E", "Pronto", "Gereed", "Pr\xEAt", "Pronto", "Listo", "Gotowy", "\u0413\u043E\u0442\u043E\u0432\u043E", "\u5C31\u7EEA"],
+  rear: ["Rear", "Hinten", "\u0421\u0437\u0430\u0434\u0438", "Atr\xE1s", "Achter", "Arri\xE8re", "Posteriore", "Trasera", "Ty\u0142", "\u0417\u0437\u0430\u0434\u0443", "\u540E"],
+  rearleft: [
+    "Rear left",
+    "Hinten links",
+    "\u0421\u0437\u0430\u0434\u0438 \u0441\u043B\u0435\u0432\u0430",
+    "Atr\xE1s esquerda",
+    "Linksachter",
+    "Arri\xE8re gauche",
+    "Posteriore sinistra",
+    "Trasera izquierda",
+    "Ty\u0142 lewy",
+    "\u0417\u0437\u0430\u0434\u0443 \u043B\u0456\u0432\u043E\u0440\u0443\u0447",
+    "\u5DE6\u540E"
+  ],
+  rearleftadd1: [
+    "Rear left, extension",
+    "Hinten links, Erweiterung",
+    "\u0421\u0437\u0430\u0434\u0438 \u0441\u043B\u0435\u0432\u0430, \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u0435",
+    "Atr\xE1s esquerda, extens\xE3o",
+    "Linksachter, uitbreiding",
+    "Arri\xE8re gauche, extension",
+    "Posteriore sinistra, estensione",
+    "Trasera izquierda, extensi\xF3n",
+    "Ty\u0142 lewy, rozszerzenie",
+    "\u0417\u0437\u0430\u0434\u0443 \u043B\u0456\u0432\u043E\u0440\u0443\u0447, \u0440\u043E\u0437\u0448\u0438\u0440\u0435\u043D\u043D\u044F",
+    "\u5DE6\u540E, \u6269\u5C55"
+  ],
+  rearleftroast: [
+    "Rear left, roaster extension",
+    "Hinten links, Br\xE4ter-Erweiterung",
+    "\u0421\u0437\u0430\u0434\u0438 \u0441\u043B\u0435\u0432\u0430, \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u0435 \u0434\u043B\u044F \u0436\u0430\u0440\u043E\u0432\u043D\u0438",
+    "Atr\xE1s esquerda, extens\xE3o para assadeira",
+    "Linksachter, braadslede-uitbreiding",
+    "Arri\xE8re gauche, extension r\xF4tissoire",
+    "Posteriore sinistra, estensione per rostiera",
+    "Trasera izquierda, extensi\xF3n para asador",
+    "Ty\u0142 lewy, rozszerzenie do brytfanny",
+    "\u0417\u0437\u0430\u0434\u0443 \u043B\u0456\u0432\u043E\u0440\u0443\u0447, \u0440\u043E\u0437\u0448\u0438\u0440\u0435\u043D\u043D\u044F \u0434\u043B\u044F \u0433\u0443\u0441\u044F\u0442\u043D\u0438\u0446\u0456",
+    "\u5DE6\u540E, \u70E4\u76D8\u6269\u5C55"
+  ],
+  rearright: [
+    "Rear right",
+    "Hinten rechts",
+    "\u0421\u0437\u0430\u0434\u0438 \u0441\u043F\u0440\u0430\u0432\u0430",
+    "Atr\xE1s direita",
+    "Rechtsachter",
+    "Arri\xE8re droit",
+    "Posteriore destra",
+    "Trasera derecha",
+    "Ty\u0142 prawy",
+    "\u0417\u0437\u0430\u0434\u0443 \u043F\u0440\u0430\u0432\u043E\u0440\u0443\u0447",
+    "\u53F3\u540E"
+  ],
+  rearrightadd1: [
+    "Rear right, extension",
+    "Hinten rechts, Erweiterung",
+    "\u0421\u0437\u0430\u0434\u0438 \u0441\u043F\u0440\u0430\u0432\u0430, \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u0435",
+    "Atr\xE1s direita, extens\xE3o",
+    "Rechtsachter, uitbreiding",
+    "Arri\xE8re droit, extension",
+    "Posteriore destra, estensione",
+    "Trasera derecha, extensi\xF3n",
+    "Ty\u0142 prawy, rozszerzenie",
+    "\u0417\u0437\u0430\u0434\u0443 \u043F\u0440\u0430\u0432\u043E\u0440\u0443\u0447, \u0440\u043E\u0437\u0448\u0438\u0440\u0435\u043D\u043D\u044F",
+    "\u53F3\u540E, \u6269\u5C55"
+  ],
   recommended: [
     "Recommended",
     "Empfohlen",
@@ -7641,6 +8134,45 @@ const VALUE_LABELS = {
     "\u66F4\u6362\u6EE4\u6C34\u5668"
   ],
   right: ["Right", "Rechts", "\u0421\u043F\u0440\u0430\u0432\u0430", "Direita", "Rechts", "Droite", "Destra", "Derecha", "Prawy", "\u041F\u0440\u0430\u0432\u043E\u0440\u0443\u0447", "\u53F3"],
+  rightadd1: [
+    "Right, extension",
+    "Rechts, Erweiterung",
+    "\u0421\u043F\u0440\u0430\u0432\u0430, \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u0435",
+    "Direita, extens\xE3o",
+    "Rechts, uitbreiding",
+    "Droite, extension",
+    "Destra, estensione",
+    "Derecha, extensi\xF3n",
+    "Prawy, rozszerzenie",
+    "\u041F\u0440\u0430\u0432\u043E\u0440\u0443\u0447, \u0440\u043E\u0437\u0448\u0438\u0440\u0435\u043D\u043D\u044F",
+    "\u53F3, \u6269\u5C55"
+  ],
+  rightpartofleft: [
+    "Left zone, right part",
+    "Linke Zone, rechter Teil",
+    "\u041B\u0435\u0432\u0430\u044F \u0437\u043E\u043D\u0430, \u043F\u0440\u0430\u0432\u0430\u044F \u0447\u0430\u0441\u0442\u044C",
+    "Zona esquerda, parte direita",
+    "Linkerzone, rechterdeel",
+    "Zone gauche, partie droite",
+    "Zona sinistra, parte destra",
+    "Zona izquierda, parte derecha",
+    "Lewe pole, prawa cz\u0119\u015B\u0107",
+    "\u041B\u0456\u0432\u0430 \u0437\u043E\u043D\u0430, \u043F\u0440\u0430\u0432\u0430 \u0447\u0430\u0441\u0442\u0438\u043D\u0430",
+    "\u5DE6\u533A, \u53F3\u534A\u90E8"
+  ],
+  rightpartofright: [
+    "Right zone, right part",
+    "Rechte Zone, rechter Teil",
+    "\u041F\u0440\u0430\u0432\u0430\u044F \u0437\u043E\u043D\u0430, \u043F\u0440\u0430\u0432\u0430\u044F \u0447\u0430\u0441\u0442\u044C",
+    "Zona direita, parte direita",
+    "Rechterzone, rechterdeel",
+    "Zone droite, partie droite",
+    "Zona destra, parte destra",
+    "Zona derecha, parte derecha",
+    "Prawe pole, prawa cz\u0119\u015B\u0107",
+    "\u041F\u0440\u0430\u0432\u0430 \u0437\u043E\u043D\u0430, \u043F\u0440\u0430\u0432\u0430 \u0447\u0430\u0441\u0442\u0438\u043D\u0430",
+    "\u53F3\u533A, \u53F3\u534A\u90E8"
+  ],
   rinderschmorbraten: [
     "Braised beef",
     "Rinder-Schmorbraten",

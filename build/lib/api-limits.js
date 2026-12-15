@@ -28,27 +28,65 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 var api_limits_exports = {};
 __export(api_limits_exports, {
-  declaredLimit: () => declaredLimit,
-  minimumGapMs: () => minimumGapMs
+  counterparts: () => counterparts,
+  countsErrors: () => countsErrors,
+  countsSeries: () => countsSeries,
+  fits: () => fits,
+  limitFor: () => limitFor,
+  limitKey: () => limitKey
 });
 module.exports = __toCommonJS(api_limits_exports);
 var import_api_limits = __toESM(require("../../src/lib/api-limits.json"));
-function declaredLimit(seconds) {
-  const allowed = import_api_limits.default.counterparts.flatMap(
-    (counterpart) => counterpart.limits.filter((limit) => limit.seconds === seconds).map((limit) => limit.max)
-  );
+function counterparts() {
+  const table = import_api_limits.default;
+  return table.counterparts;
+}
+function fits(call, match) {
+  return Object.entries(match).every(([key, value]) => {
+    if (value === void 0) {
+      return true;
+    }
+    if (key === "hostPattern") {
+      return new RegExp(String(value)).test(call.host);
+    }
+    if (key === "pathPattern") {
+      return new RegExp(String(value)).test(call.path.split("?")[0]);
+    }
+    if (key === "bodyPattern") {
+      return call.body !== void 0 && new RegExp(String(value)).test(call.body.slice(0, 1024));
+    }
+    return call[key] === value;
+  });
+}
+function limitKey(limit) {
+  if (limit.concurrent === true) {
+    return "concurrent";
+  }
+  if (limit.errors === "successive") {
+    return `${limit.seconds} successive errors`;
+  }
+  return limit.errors === true ? `${limit.seconds} errors` : String(limit.seconds);
+}
+function countsErrors(key) {
+  return key.endsWith(" errors");
+}
+function countsSeries(key) {
+  return key.endsWith(" successive errors");
+}
+function limitFor(call, seconds) {
+  const allowed = counterparts().filter((c) => fits(call, c.match)).flatMap((c) => c.limits.filter((l) => l.seconds === seconds && l.concurrent !== true && !countsErrors(limitKey(l)))).map((l) => l.max);
   if (allowed.length === 0) {
-    throw new Error(`src/lib/api-limits.json declares no limit for ${seconds} s`);
+    throw new Error(`src/lib/api-limits.json declares no limit for ${call.method} ${call.path} in ${seconds} s`);
   }
   return Math.min(...allowed);
 }
-function minimumGapMs() {
-  const shortest = Math.min(...import_api_limits.default.counterparts.flatMap((counterpart) => counterpart.limits.map((l) => l.seconds)));
-  return Math.ceil(shortest * 1e3 / declaredLimit(shortest));
-}
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
-  declaredLimit,
-  minimumGapMs
+  counterparts,
+  countsErrors,
+  countsSeries,
+  fits,
+  limitFor,
+  limitKey
 });
 //# sourceMappingURL=api-limits.js.map

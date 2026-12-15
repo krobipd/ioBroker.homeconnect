@@ -26,14 +26,21 @@ __export(oauth_exports, {
   accessExpiryMs: () => accessExpiryMs,
   extractRefreshToken: () => extractRefreshToken,
   needsRefresh: () => needsRefresh,
+  storedLoginMode: () => storedLoginMode,
+  storedMode: () => storedMode,
   toStoredToken: () => toStoredToken
 });
 module.exports = __toCommonJS(oauth_exports);
+var import_app_client = require("./app-client");
+var import_pure_helpers = require("./pure-helpers");
 const DEVICE_AUTH_PATH = "/security/oauth/device_authorization";
 const TOKEN_PATH = "/security/oauth/token";
 const REFRESH_MARGIN_MS = 60 * 60 * 1e3;
 const REFRESH_CHECK_INTERVAL_MS = 10 * 60 * 1e3;
 const ASSUMED_LIFETIME_S = 86400;
+function storedMode(token) {
+  return token.mode === "app" ? "app" : "api";
+}
 class OAuthError extends Error {
   /**
    * @param message human-readable error message
@@ -86,7 +93,16 @@ function extractRefreshToken(raw) {
   }
   return void 0;
 }
-function toStoredToken(body, now) {
+function storedLoginMode(raw) {
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return "api";
+  }
+  return (0, import_pure_helpers.isRecord)(parsed) && parsed.mode === "app" ? "app" : "api";
+}
+function toStoredToken(body, now, mode = "api") {
   if (body === null || typeof body !== "object") {
     throw new OAuthError("Token response is not an object");
   }
@@ -106,7 +122,8 @@ function toStoredToken(body, now) {
     accessExpires: accessExpiryMs(expiresIn, now),
     scope: typeof scope === "string" ? scope : "",
     accessLifetimeMs: expiresIn * 1e3,
-    ...usable ? {} : { lifetimeAssumed: true }
+    ...usable ? {} : { lifetimeAssumed: true },
+    mode
   };
 }
 class HomeConnectAuth {
@@ -131,6 +148,7 @@ class HomeConnectAuth {
    * @throws {OAuthError} on a malformed or error response
    */
   async startDeviceFlow() {
+    this.requireFlow("device");
     const res = await this.post(DEVICE_AUTH_PATH, {
       client_id: this.config.clientId,
       scope: "IdentifyAppliance Monitor Settings Control"
@@ -175,6 +193,7 @@ class HomeConnectAuth {
    * @throws {OAuthError} on every answer that is not pending or slow_down
    */
   async pollForToken(deviceCode) {
+    this.requireFlow("device");
     const res = await this.post(TOKEN_PATH, {
       grant_type: "urn:ietf:params:oauth:grant-type:device_code",
       device_code: deviceCode,
@@ -182,7 +201,7 @@ class HomeConnectAuth {
       ...this.secret()
     });
     if (res.ok) {
-      return toStoredToken(res.body, this.now());
+      return toStoredToken(res.body, this.now(), "api");
     }
     const { code, description } = this.oauthErrorOf(res.body);
     if (code === "authorization_pending") {
@@ -207,11 +226,8 @@ class HomeConnectAuth {
    * @throws {OAuthError} if the refresh is rejected (e.g. invalid_grant)
    */
   async refresh(refreshToken) {
-    const res = await this.post(TOKEN_PATH, {
-      grant_type: "refresh_token",
-      refresh_token: refreshToken,
-      ...this.secret()
-    });
+    const form = this.isApp() ? { grant_type: "refresh_token", client_id: this.config.clientId, refresh_token: refreshToken } : { grant_type: "refresh_token", refresh_token: refreshToken, ...this.secret() };
+    const res = await this.post(TOKEN_PATH, form);
     if (!res.ok) {
       const { code, description } = this.oauthErrorOf(res.body);
       throw new OAuthError(
@@ -221,7 +237,55 @@ class HomeConnectAuth {
         res.status
       );
     }
-    return toStoredToken(res.body, this.now());
+    return toStoredToken(res.body, this.now(), this.isApp() ? "app" : "api");
+  }
+  /**
+   * Exchange the one-time code of an app sign-in for a token (Authorization Code with PKCE, the app flow only).
+   *
+   * @param code the code out of the pasted address
+   * @param verifier the PKCE verifier the sign-in link was made with
+   * @returns the stored token
+   * @throws {OAuthError} if the exchange is refused (a used or foreign code: `invalid_grant`) or the answer is malformed
+   */
+  async exchangeCode(code, verifier) {
+    this.requireFlow("app");
+    const res = await this.post(TOKEN_PATH, {
+      grant_type: "authorization_code",
+      client_id: this.config.clientId,
+      redirect_uri: import_app_client.APP_REDIRECT_URI,
+      code,
+      code_verifier: verifier
+    });
+    if (!res.ok) {
+      const { code: error, description } = this.oauthErrorOf(res.body);
+      throw new OAuthError(
+        `Sign-in code exchange failed: ${describe(error, description, res.status)}`,
+        error,
+        description,
+        res.status
+      );
+    }
+    return toStoredToken(res.body, this.now(), "app");
+  }
+  /**
+   * Whether this driver signs in with the app's client.
+   *
+   * @returns true in the app flow
+   */
+  isApp() {
+    return this.config.flow === "app";
+  }
+  /**
+   * Refuse a step of the other flow before any request — the device flow is closed to the app's client, and a code
+   * exchange belongs to the app flow alone.
+   *
+   * @param flow the flow the step belongs to
+   * @throws {OAuthError} when this driver runs the other flow
+   */
+  requireFlow(flow) {
+    if (flow === "app" !== this.isApp()) {
+      throw new OAuthError(`This sign-in step belongs to the ${flow} flow, not to the configured one.`);
+    }
   }
   /**
    * The client secret as a form field — only when one is configured.
@@ -268,6 +332,8 @@ function describe(code, description, status) {
   accessExpiryMs,
   extractRefreshToken,
   needsRefresh,
+  storedLoginMode,
+  storedMode,
   toStoredToken
 });
 //# sourceMappingURL=oauth.js.map

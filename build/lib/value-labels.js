@@ -34,7 +34,7 @@ const DEFAULT_LABEL_LANGUAGE = "en";
 const LANGUAGE_SETTING_KEY = "BSH.Common.Setting.Language";
 function ownValueLabel(bshValue, lang) {
   var _a;
-  const row = import_value_label_table.VALUE_LABELS[lastSegment(bshValue).toLowerCase()];
+  const row = import_value_label_table.VALUE_LABELS[labelKey(bshValue)];
   if (!row) {
     return void 0;
   }
@@ -114,6 +114,15 @@ function catalogValues(key, value) {
 }
 function lastSegment(bshValue) {
   return bshValue.slice(bshValue.lastIndexOf(".") + 1);
+}
+function labelKey(bshValue) {
+  var _a;
+  const parts = bshValue.toLowerCase().split(".");
+  const tail = (_a = parts[parts.length - 1]) != null ? _a : "";
+  if (!/^\d+$/.test(tail)) {
+    return tail;
+  }
+  return parts.length > 1 ? `${parts[parts.length - 2]}.${tail}` : "";
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {

@@ -20,6 +20,7 @@ var known_objects_exports = {};
 __export(known_objects_exports, {
   KnownObjects: () => KnownObjects,
   coveredBy: () => coveredBy,
+  extendedWith: () => extendedWith,
   mergedWith: () => mergedWith,
   sameStructure: () => sameStructure,
   storedAfterSet: () => storedAfterSet
@@ -53,6 +54,26 @@ function mergedWith(stored, patch) {
   }
   return base;
 }
+const REPLACED_LISTS = [
+  ["native", "repositories"],
+  ["native", "certificates"],
+  ["native", "devices"],
+  ["common", "members"]
+];
+function extendedWith(stored, patch) {
+  if (!isPlain(stored) || !isPlain(patch)) {
+    return mergedWith(stored, patch);
+  }
+  let base = stored;
+  for (const [part, key] of REPLACED_LISTS) {
+    const named = patch[part];
+    const held = base[part];
+    if (isPlain(named) && key in named && isPlain(held) && held[key]) {
+      base = { ...base, [part]: { ...held, [key]: [] } };
+    }
+  }
+  return mergedWith(base, patch);
+}
 function sameStructure(a, b) {
   if (Object.is(a, b)) {
     return true;
@@ -67,7 +88,7 @@ function sameStructure(a, b) {
   return false;
 }
 function coveredBy(patch, stored) {
-  return sameStructure(mergedWith(stored, patch), stored);
+  return sameStructure(extendedWith(stored, patch), stored);
 }
 const STAMPED = ["from", "user", "ts"];
 const PRESERVED_COMMON = ["custom", "smartName", "material", "habpanel", "mobile"];
@@ -222,6 +243,20 @@ class KnownObjects {
     return this.objects.get(this.full(id));
   }
   /**
+   * The full ids of the known objects — after `load()` the whole own tree, so nobody reads it a second time.
+   *
+   * @param below relative or full id; when given, only the ids below it (without the id itself)
+   * @returns the full ids in the order they were read or first written
+   */
+  ids(below) {
+    const all = [...this.objects.keys()];
+    if (below === void 0) {
+      return all;
+    }
+    const root = `${this.full(below)}.`;
+    return all.filter((id) => id.startsWith(root));
+  }
+  /**
    * `extendObject`, left out when the stored object already carries the patch.
    *
    * @param id relative or full id
@@ -236,7 +271,7 @@ class KnownObjects {
         return false;
       }
       await this.adapter.extendObject(id, patch);
-      this.objects.set(key, mergedWith(stored, patch));
+      this.objects.set(key, extendedWith(stored, patch));
       return true;
     });
   }
@@ -282,6 +317,7 @@ class KnownObjects {
 0 && (module.exports = {
   KnownObjects,
   coveredBy,
+  extendedWith,
   mergedWith,
   sameStructure,
   storedAfterSet
